@@ -1,77 +1,73 @@
 # Decky Brightness Control (v1.0.0)
 
-Plugin para **Decky Loader** que permite controlar el brillo de televisores, monitores y pantallas externas mediante **DDC/CI (`ddcutil`)** en dispositivos que no sean una Steam Deck (PC de escritorio, HTPC, Bazzite, SteamOS, ChimeraOS, etc.), colocando el deslizador de brillo **directamente encima de los deslizadores de sonido y micrófono en el menú de Ajustes Rápidos (QAM)**, igual que en la Steam Deck original.
-
-> **Nota honesta sobre este proyecto:**  
-> Este proyecto se hizo **de principio a fin con vibecoding**. Yo solo soy una jugadora que no quería quemarse los ojos por las noches (xD). Si te sirve para bajar el brillo del monitor o la tele desde el sillón con el mando sin quedarte ciega a las 3 de la mañana, ¡misión cumplida! XD
+A **Decky Loader** plugin to control the brightness of external TVs, monitors, and displays over **DDC/CI (`ddcutil`)** on non-Steam Deck devices (desktop Linux, HTPC, Bazzite, SteamOS, ChimeraOS, etc.), placing the brightness slider **directly above the Volume and Microphone sliders in Steam's Quick Access Menu (QAM)** — just like on the original Steam Deck.
 
 ---
 
-## ¿Qué hace este plugin?
+## Features
 
-- **Integración nativa en Ajustes Rápidos (QAM):** En lugar de obligarte a entrar siempre a la pestaña de plugins de Decky, inyecta la sección de **Brillo** justo encima de los deslizadores de **Volumen** y **Micrófono** dentro del menú de Ajustes Rápidos de Steam, igual que en una Steam Deck real.
-- **Navegación 100% compatible con mando:** Usa los propios componentes nativos de SteamOS (`PanelSection`, `SliderField`) y el título traducido del sistema, así que funciona perfecto con la cruceta/joystick y con temas de CSS Loader.
-- **Control estable por DDC/CI (`ddcutil`):**
-  - Agrupa automáticamente los movimientos rápidos del deslizador para no saturar el bus I2C y aplicar siempre el valor final exacto.
-  - Reintenta ante errores temporales del monitor/TV y evita conflictos de librerías con Decky Loader.
-  - Soporta múltiples monitores o televisores (con un deslizador unificado o uno individual por pantalla).
-- **Seguro y resiliente:** Incluye `ErrorBoundary` y limpieza completa al desactivarse para no romper nunca el QAM de Steam.
-
----
-
-## Requisitos
-
-1. **Decky Loader** (v3.0 o superior).
-2. **`ddcutil`** instalado en el sistema:
-   - En **Bazzite** suele venir preinstalado.
-   - En otras distribuciones:
-     - Arch / SteamOS / CachyOS: `sudo pacman -S ddcutil`
-     - Fedora: `sudo dnf install ddcutil`
-     - Ubuntu / Debian: `sudo apt install ddcutil`
-3. **DDC/CI activado** en el menú físico (OSD) de tu monitor o televisor.
+- **Native Quick Settings (QAM) integration:** Injects the **Brightness** section right above the native **Audio** (Volume & Microphone) sliders inside Steam's Quick Settings tab instead of burying it only inside the Decky plugins menu.
+- **100% native gamepad & theme support:** Uses SteamOS's own `PanelSection`, `SliderField`, and localized section title, preserving native D-pad/stick navigation and CSS Loader theme compatibility.
+- **Resilient DDC/CI backend (`ddcutil`):**
+  - Per-bus I2C locking and latest-value coalescing queue so rapid controller adjustments stay smooth without flooding the I2C bus and always settle on your exact final brightness value.
+  - Automatic `LD_LIBRARY_PATH` and `LC_ALL=C` sanitization to avoid conflicts with Decky Loader's bundled runtime libraries and non-English system locales.
+  - Automatic retries on transient I2C errors and compatibility across `ddcutil` 1.x, 2.x, and 3.x.
+  - Cleanly skips non-DDC displays (`Invalid display`) and supports monitors whose VCP brightness scale differs from 0–100.
+- **Multi-display support:** Use a single unified slider across all enabled external displays or separate sliders per monitor.
+- **Safe & fault-tolerant:** Wrapped in a dedicated React `ErrorBoundary` with clean teardown on `onDismantle` so it never disrupts Steam's native Quick Access Menu.
 
 ---
 
-## Cómo instalarlo
+## Requirements
 
-### Opción fácil (desde el archivo `.zip` en Decky)
-
-1. Descarga el archivo **`Decky Brightness Control.zip`** desde este repositorio (o desde *Releases*).
-2. En Modo Juego / Big Picture abre el menú de **Decky Loader** (icono del enchufe).
-3. Entra a **Configuración** (engranaje) y activa el **Modo desarrollador** (*Developer Mode*).
-4. Ve a la pestaña **Desarrollador** y elige **Instalar plugin desde archivo ZIP** (*Install Plugin from ZIP*).
-5. Selecciona **`Decky Brightness Control.zip`** y confirma.
-
----
-
-## Cómo se usa
-
-1. Abre el **Menú de Acceso Rápido (QAM)** (`...` o `Steam + A` / `Guía + A`) y entra en la pestaña de **Ajustes Rápidos** (el icono del engranaje).
-2. Verás el deslizador de **Brillo** directamente **encima de los deslizadores de Sonido y Micrófono**.
-3. Mueve el brillo con la cruceta o el joystick como si fuera una Steam Deck original.
-
-### Configuración adicional (opcional)
-
-Si entras a **Decky Brightness Control** dentro de la pestaña de plugins de Decky, puedes ajustar:
-
-- **Mostrar encima de Sonido y Mic (QAM):** Activa o desactiva la inyección en Ajustes Rápidos.
-- **Deslizador unificado:** Controla todas tus pantallas externas juntas con un solo deslizador o sepáralas en un deslizador por monitor.
-- **Ocultar si no hay pantallas / si hay brillo nativo:** Mantiene limpio el QAM si no hay monitores DDC/CI conectados.
-- **Salto del deslizador (`1%`, `2%`, `5%`, `10%`):** Ajusta qué tan rápido cambia el brillo con el mando.
-- **Velocidad DDC/CI (`0.2x` a `1.5x`):** Útil si tienes una TV o monitor lento que ignora comandos muy seguidos.
-- **Brillo mínimo y máximo:** Por ejemplo, fijar un mínimo de `5%` o `10%` si tu monitor se apaga demasiado al `0%`.
-- **Volver a escanear pantallas y diagnóstico:** Muestra si `ddcutil`, los buses `/dev/i2c-*` y la integración en el QAM están activos.
+1. **Decky Loader** (v3.0 or newer).
+2. **`ddcutil`** installed on your system:
+   - **Bazzite:** Pre-installed by default.
+   - **Arch / SteamOS / CachyOS:** `sudo pacman -S ddcutil`
+   - **Fedora:** `sudo dnf install ddcutil`
+   - **Ubuntu / Debian:** `sudo apt install ddcutil`
+3. **DDC/CI enabled** in your monitor or TV's on-screen display (OSD) menu.
 
 ---
 
-## Solución de problemas rápida
+## Installation
 
-- **No aparece ninguna pantalla:** Revisa en el menú propio del monitor/TV que **DDC/CI** esté en `Activado` (*On*) y pulsa **Volver a escanear pantallas** dentro del plugin.
-- **El brillo tarda o salta en una TV:** Sube la **Velocidad DDC/CI** a `Seguro (1.0x)` o `Estricto / TVs (1.5x)`.
+1. Go to the **[Releases](https://github.com/Cyangata/Decky-Brightness-Control/releases)** page and download **`Decky Brightness Control.zip`** from the latest release.
+2. In Gaming Mode / Big Picture Mode, open the **Decky Loader** menu (plug icon).
+3. Open **Settings** (gear icon) and enable **Developer Mode**.
+4. In the **Developer** tab, select **Install Plugin from ZIP**.
+5. Pick **`Decky Brightness Control.zip`** and confirm.
 
 ---
 
-## Compilar y empaquetar desde el código fuente
+## Usage
+
+1. Open Steam's **Quick Access Menu (QAM)** (`...` or `Steam + A` / `Guide + A`) and navigate to the **Quick Settings** tab (gear icon).
+2. The **Brightness** slider appears directly **above the Volume and Microphone sliders**.
+3. Adjust brightness with your controller D-pad or joystick just like on a Steam Deck.
+
+### Additional Settings (Optional)
+
+Open **Decky Brightness Control** from the Decky plugins list to configure:
+
+- **Show above Volume & Mic (QAM):** Toggle native Quick Settings injection on or off.
+- **Unified slider:** Control all enabled external displays with one slider, or show an individual slider per display.
+- **Auto-hide if no displays / Hide if native slider exists:** Keep Quick Settings clean when no DDC/CI monitor is connected or when Steam already displays a built-in brightness slider.
+- **Slider step size (`1%`, `2%`, `5%`, `10%`):** Brightness increment per controller press.
+- **DDC/CI timing (`0.2x`–`1.5x`):** Increase if a slower TV or monitor drops commands or flickers.
+- **Minimum & Maximum brightness:** Clamp the usable brightness range (for example, `5%`–`100%` if your monitor gets too dark at `0%`).
+- **Rescan Displays & Diagnostics:** Refresh hot-plugged monitors and inspect `ddcutil`, `/dev/i2c-*`, and QAM hook status.
+
+---
+
+## Troubleshooting
+
+- **No displays detected:** Check your monitor/TV OSD settings to confirm **DDC/CI** is set to **On**, then press **Rescan Displays** in the plugin panel.
+- **Sluggish or skipped updates on a TV:** Increase **DDC/CI timing** to `Safe (1.0x)` or `Strict / TVs (1.5x)`.
+
+---
+
+## Building from Source
 
 ```bash
 npm install
@@ -82,8 +78,8 @@ npm run test:backend
 npm run package
 ```
 
-Esto generará y validará automáticamente el archivo `Decky Brightness Control.zip`.
+This builds, tests, and packages a verified `Decky Brightness Control.zip` archive.
 
-## Licencia
+## License
 
-MIT — ver [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
