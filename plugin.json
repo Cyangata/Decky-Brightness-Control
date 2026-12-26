@@ -1,0 +1,11 @@
+{
+  "name": "Decky Brightness Control",
+  "author": "Cyan La Gata",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["utility", "brightness", "ddc", "display", "monitor"],
+    "description": "Control brightness of external monitors and TVs via DDC/CI directly above the Volume and Microphone sliders in Steam's Quick Access Menu.",
+    "image": "https://raw.githubusercontent.com/SteamDeckHomebrew/decky-plugin-template/main/assets/logo.png"
+  }
+}

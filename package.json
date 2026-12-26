@@ -1,0 +1,54 @@
+{
+  "name": "decky-brightness-control",
+  "version": "1.0.0",
+  "description": "DDC/CI external display brightness control integrated directly into the Steam Quick Access Menu above Volume and Microphone sliders.",
+  "type": "module",
+  "scripts": {
+    "build": "rollup -c",
+    "watch": "rollup -c -w",
+    "typecheck": "tsc --noEmit",
+    "test:frontend": "node --test tests/frontend/*.test.mjs",
+    "test:backend": "python3 -m unittest discover -s tests/backend -v",
+    "package": "bash scripts/package.sh"
+  },
+  "keywords": [
+    "decky",
+    "decky-loader",
+    "plugin",
+    "steamos",
+    "bazzite",
+    "brightness",
+    "ddc",
+    "ddcutil"
+  ],
+  "license": "MIT",
+  "author": "Cyan La Gata",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Cyangata/Decky-Brightness-Control.git"
+  },
+  "homepage": "https://github.com/Cyangata/Decky-Brightness-Control#readme",
+  "bugs": {
+    "url": "https://github.com/Cyangata/Decky-Brightness-Control/issues"
+  },
+  "devDependencies": {
+    "@decky/rollup": "^1.0.1",
+    "@decky/ui": "^4.10.6",
+    "@types/react": "^19.1.13",
+    "@types/react-dom": "^19.1.9",
+    "rollup": "^4.50.2",
+    "typescript": "^5.9.2"
+  },
+  "dependencies": {
+    "@decky/api": "^1.1.2",
+    "tslib": "^2.8.1"
+  },
+  "pnpm": {
+    "peerDependencyRules": {
+      "ignoreMissing": [
+        "react",
+        "react-dom"
+      ]
+    }
+  }
+}
