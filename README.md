@@ -1,6 +1,8 @@
-# Decky Brightness Control (v1.0.0)
+# Decky Brightness Control (v1.1.0)
 
-A **Decky Loader** plugin to control the brightness of external TVs, monitors, and displays over **DDC/CI (`ddcutil`)** on non-Steam Deck devices (desktop Linux, HTPC, Bazzite, SteamOS, ChimeraOS, etc.), placing the brightness slider **directly above the Volume and Microphone sliders in Steam's Quick Access Menu (QAM)** — just like on the original Steam Deck.
+![Decky Brightness Control](assets/banner.jpg)
+
+A **Decky Loader** plugin to control the brightness of external TVs, monitors, and displays over **DDC/CI** on non-Steam Deck devices and docked Steam Decks, placing the brightness slider **directly above the Volume and Microphone sliders in Steam's Quick Access Menu (QAM)** — just like on the original Steam Deck.
 
 ---
 
@@ -8,11 +10,10 @@ A **Decky Loader** plugin to control the brightness of external TVs, monitors, a
 
 - **Native Quick Settings (QAM) integration:** Injects the **Brightness** section right above the native **Audio** (Volume & Microphone) sliders inside Steam's Quick Settings tab instead of burying it only inside the Decky plugins menu.
 - **100% native gamepad & theme support:** Uses SteamOS's own `PanelSection`, `SliderField`, and localized section title, preserving native D-pad/stick navigation and CSS Loader theme compatibility.
-- **Resilient DDC/CI backend (`ddcutil`):**
-  - Per-bus I2C locking and latest-value coalescing queue so rapid controller adjustments stay smooth without flooding the I2C bus and always settle on your exact final brightness value.
-  - Automatic `LD_LIBRARY_PATH` and `LC_ALL=C` sanitization to avoid conflicts with Decky Loader's bundled runtime libraries and non-English system locales.
-  - Automatic retries on transient I2C errors and compatibility across `ddcutil` 1.x, 2.x, and 3.x.
-  - Cleanly skips non-DDC displays (`Invalid display`) and supports monitors whose VCP brightness scale differs from 0–100.
+- **Dual resilient DDC/CI backend:**
+  - **Primary (`ddcutil`):** Used automatically whenever `ddcutil` is installed (e.g. Bazzite and desktop Linux), with automatic `LD_LIBRARY_PATH`/`LC_ALL=C` sanitization and compatibility across `ddcutil` 1.x, 2.x, and 3.x.
+  - **Built-in Native I2C Fallback (zero external dependencies):** Pure-Python VESA DDC/CI + EDID communication directly over `/dev/i2c-*` when `ddcutil` is not installed (such as stock SteamOS on a docked Steam Deck).
+  - Per-bus I2C locking, latest-value coalescing queue for smooth controller adjustment, automatic retries on transient I2C errors, and automatic skipping of internal/non-DDC panels.
 - **Multi-display support:** Use a single unified slider across all enabled external displays or separate sliders per monitor.
 - **Safe & fault-tolerant:** Wrapped in a dedicated React `ErrorBoundary` with clean teardown on `onDismantle` so it never disrupts Steam's native Quick Access Menu.
 
@@ -21,22 +22,21 @@ A **Decky Loader** plugin to control the brightness of external TVs, monitors, a
 ## Requirements
 
 1. **Decky Loader** (v3.0 or newer).
-2. **`ddcutil`** installed on your system:
-   - **Bazzite:** Pre-installed by default.
-   - **Arch / SteamOS / CachyOS:** `sudo pacman -S ddcutil`
-   - **Fedora:** `sudo dnf install ddcutil`
-   - **Ubuntu / Debian:** `sudo apt install ddcutil`
-3. **DDC/CI enabled** in your monitor or TV's on-screen display (OSD) menu.
+2. **DDC/CI enabled** in your monitor or TV's on-screen display (OSD) menu.
+3. **`ddcutil`** *(recommended, optional in v1.1.0+)*:
+   - Pre-installed on **Bazzite**.
+   - On **stock SteamOS**, the built-in native `/dev/i2c-*` backend works out of the box with no extra packages required.
+   - Optional manual install on other distros: `sudo pacman -S ddcutil` / `sudo dnf install ddcutil` / `sudo apt install ddcutil`.
 
 ---
 
 ## Installation
 
-1. Go to the **[Releases](https://github.com/Cyangata/Decky-Brightness-Control/releases)** page and download **`Decky Brightness Control.zip`** from the latest release.
+1. Go to the **[Releases](https://github.com/Cyangata/Decky-Brightness-Control/releases)** page and download **`Decky.Brightness.Control.zip`** (or `Decky Brightness Control.zip`) from the latest release.
 2. In Gaming Mode / Big Picture Mode, open the **Decky Loader** menu (plug icon).
 3. Open **Settings** (gear icon) and enable **Developer Mode**.
 4. In the **Developer** tab, select **Install Plugin from ZIP**.
-5. Pick **`Decky Brightness Control.zip`** and confirm.
+5. Pick the downloaded `.zip` file and confirm.
 
 ---
 
@@ -56,7 +56,7 @@ Open **Decky Brightness Control** from the Decky plugins list to configure:
 - **Slider step size (`1%`, `2%`, `5%`, `10%`):** Brightness increment per controller press.
 - **DDC/CI timing (`0.2x`–`1.5x`):** Increase if a slower TV or monitor drops commands or flickers.
 - **Minimum & Maximum brightness:** Clamp the usable brightness range (for example, `5%`–`100%` if your monitor gets too dark at `0%`).
-- **Rescan Displays & Diagnostics:** Refresh hot-plugged monitors and inspect `ddcutil`, `/dev/i2c-*`, and QAM hook status.
+- **Rescan Displays & Diagnostics:** Refresh hot-plugged monitors and inspect active DDC backend (`ddcutil` or built-in native I2C), `/dev/i2c-*` count, and QAM hook status.
 
 ---
 
@@ -67,15 +67,15 @@ Open **Decky Brightness Control** from the Decky plugins list to configure:
 
 ---
 
-## Building from Source
+## Building from Source (pnpm v9)
 
 ```bash
-npm install
-npm run typecheck
-npm run build
-npm run test:frontend
-npm run test:backend
-npm run package
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm run build
+pnpm run test:frontend
+pnpm run test:backend
+pnpm run package
 ```
 
 This builds, tests, and packages a verified `Decky Brightness Control.zip` archive.

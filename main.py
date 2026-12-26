@@ -1,12 +1,15 @@
 """
-Decky Brightness Control v1.0.0 - Backend
-Controls external monitor and TV brightness via DDC/CI (ddcutil).
-Designed for high resilience on non-Steam Deck Linux/SteamOS/Bazzite devices.
+Decky Brightness Control v1.1.0 - Backend
+Controls external monitor and TV brightness via DDC/CI.
+Primary backend: ddcutil (when installed, e.g. Bazzite / desktop Linux).
+Fallback backend: pure-Python VESA DDC/CI over /dev/i2c-* (zero external
+dependencies, works out of the box on stock SteamOS / docked Steam Deck).
 """
 
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import glob
 import json
 import logging
@@ -33,7 +36,16 @@ except ImportError:
         )
     )
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
+
+# Linux I2C ioctl constants & VESA DDC/CI addresses
+I2C_SLAVE = 0x0703
+I2C_SLAVE_FORCE = 0x0706
+DDC_EDID_ADDR = 0x50
+DDC_CI_ADDR = 0x37
+DDC_VCP_BRIGHTNESS = 0x10
+EDID_MAGIC = b"\x00\xff\xff\xff\xff\xff\xff\x00"
+INTERNAL_CONNECTOR_PREFIXES = ("edp", "lvds", "dsi")
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "inject_in_qam": True,
@@ -144,8 +156,290 @@ def _clean_field(text: str) -> str:
 def _format_connector_name(drm_connector: str) -> str:
     if not drm_connector:
         return ""
-    # Convert "card0-HDMI-A-3" -> "HDMI-A-3"
     return re.sub(r"^card\d+-", "", drm_connector.strip())
+
+
+def _is_internal_connector(drm_connector: str) -> bool:
+    short = _format_connector_name(drm_connector).lower()
+    return any(short.startswith(prefix) for prefix in INTERNAL_CONNECTOR_PREFIXES)
+
+
+def _build_display_entry(
+    display_number: int,
+    bus: int,
+    drm_connector: str,
+    manufacturer: str,
+    model: str,
+    serial: str,
+) -> Dict[str, Any]:
+    mfg = _clean_field(manufacturer)
+    mdl = _clean_field(model)
+    ser = _clean_field(serial)
+    connector = drm_connector.strip()
+    short_conn = _format_connector_name(connector)
+
+    if mdl and mfg and not mdl.upper().startswith(mfg.upper()):
+        name = mdl if len(mdl) >= 4 else f"{mfg} {mdl}"
+    elif mdl:
+        name = mdl
+    elif mfg and short_conn:
+        name = f"{mfg} ({short_conn})"
+    elif short_conn:
+        name = f"{short_conn} (Bus {bus})"
+    else:
+        name = f"Display {display_number} (Bus {bus})"
+
+    if ser:
+        display_id = f"{mfg}:{mdl}:{ser}"
+    elif connector:
+        display_id = f"{connector}:{mfg}:{mdl}"
+    else:
+        display_id = f"bus:{bus}"
+
+    return {
+        "id": display_id,
+        "display_number": display_number,
+        "bus": bus,
+        "name": name,
+        "manufacturer": mfg,
+        "model": mdl,
+        "serial": ser,
+        "drm_connector": short_conn or connector,
+        "brightness": 50,
+        "raw_value": 50,
+        "max_value": 100,
+        "ddc_supported": True,
+        "error": None,
+    }
+
+
+# ------------------------------------------------------------------
+# Pure-Python VESA DDC/CI & EDID protocol helpers (zero dependencies)
+# ------------------------------------------------------------------
+
+
+def parse_edid(data: bytes) -> Optional[Dict[str, str]]:
+    """
+    Parse 128-byte EDID block to extract manufacturer PNP ID, monitor name, and serial.
+    Returns None if data does not start with the standard EDID magic header.
+    """
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 128:
+        return None
+    if bytes(data[:8]) != EDID_MAGIC:
+        return None
+
+    mfg_raw = (data[8] << 8) | data[9]
+    c1 = ((mfg_raw >> 10) & 0x1F) + 64
+    c2 = ((mfg_raw >> 5) & 0x1F) + 64
+    c3 = (mfg_raw & 0x1F) + 64
+    manufacturer = "".join(
+        chr(c) for c in (c1, c2, c3) if 65 <= c <= 90
+    )
+
+    model = ""
+    serial = ""
+    for offset in (54, 72, 90, 108):
+        block = data[offset : offset + 18]
+        if block[0] == 0 and block[1] == 0 and block[2] == 0:
+            tag = block[3]
+            text = (
+                block[5:18]
+                .split(b"\x0a", 1)[0]
+                .split(b"\x00", 1)[0]
+                .decode("ascii", errors="ignore")
+                .strip()
+            )
+            if tag == 0xFC and text and not model:
+                model = text
+            elif tag == 0xFF and text and not serial:
+                serial = text
+
+    if not serial:
+        serial_num = int.from_bytes(data[12:16], "little")
+        if serial_num > 0:
+            serial = str(serial_num)
+
+    return {
+        "manufacturer": manufacturer,
+        "model": model,
+        "serial": serial,
+    }
+
+
+def build_ddc_get_vcp_packet(vcp_code: int = DDC_VCP_BRIGHTNESS) -> bytes:
+    """Build a VESA DDC/CI Get VCP Feature request packet."""
+    payload = [0x51, 0x82, 0x01, vcp_code & 0xFF]
+    chk = DDC_CI_ADDR << 1  # 0x6E
+    for b in payload:
+        chk ^= b
+    return bytes(payload + [chk & 0xFF])
+
+
+def build_ddc_set_vcp_packet(vcp_code: int, value: int) -> bytes:
+    """Build a VESA DDC/CI Set VCP Feature request packet."""
+    val = max(0, min(0xFFFF, int(value)))
+    payload = [0x51, 0x84, 0x03, vcp_code & 0xFF, (val >> 8) & 0xFF, val & 0xFF]
+    chk = DDC_CI_ADDR << 1  # 0x6E
+    for b in payload:
+        chk ^= b
+    return bytes(payload + [chk & 0xFF])
+
+
+def parse_ddc_vcp_reply(
+    reply: bytes, expected_vcp: int = DDC_VCP_BRIGHTNESS
+) -> Optional[Tuple[int, int]]:
+    """
+    Parse a VESA DDC/CI Get VCP Feature Reply packet.
+    Format: [0x6E, 0x88, 0x02, result_code, vcp_code, vcp_type, max_hi, max_lo, cur_hi, cur_lo, chk]
+    Returns (current_value, max_value) or None if invalid/unsupported.
+    """
+    if not isinstance(reply, (bytes, bytearray)) or len(reply) < 11:
+        return None
+    if reply[0] != 0x6E:
+        return None
+    length = reply[1] & 0x7F
+    if length < 8 or len(reply) < length + 3:
+        return None
+    if reply[2] != 0x02:  # VCP Feature Reply opcode
+        return None
+    if reply[3] != 0x00:  # 0x00 = No Error; 0x01 = Unsupported VCP code
+        return None
+    if reply[4] != (expected_vcp & 0xFF):
+        return None
+
+    # Validate XOR checksum per VESA DDC/CI (host destination addr 0x50 ^ bytes[0..length+1])
+    chk_idx = length + 2
+    calc_50 = 0x50
+    for b in reply[:chk_idx]:
+        calc_50 ^= b
+    # Some non-compliant monitors compute checksum seeded with 0x6F (read addr)
+    calc_6f = 0x6F
+    for b in reply[:chk_idx]:
+        calc_6f ^= b
+    if reply[chk_idx] not in (calc_50 & 0xFF, calc_6f & 0xFF):
+        return None
+
+    max_val = (reply[6] << 8) | reply[7]
+    cur_val = (reply[8] << 8) | reply[9]
+    if max_val <= 0:
+        return None
+    return (max(0, min(max_val, cur_val)), max_val)
+
+
+def _i2c_set_slave(fd: int, addr: int) -> None:
+    try:
+        fcntl.ioctl(fd, I2C_SLAVE, addr)
+    except OSError:
+        fcntl.ioctl(fd, I2C_SLAVE_FORCE, addr)
+
+
+def _map_drm_connectors_by_bus() -> Dict[int, str]:
+    """Map /dev/i2c-<bus> numbers to their DRM connector name via /sys/class/drm."""
+    mapping: Dict[int, str] = {}
+    try:
+        for conn_dir in sorted(glob.glob("/sys/class/drm/card*-*")):
+            conn_name = os.path.basename(conn_dir)
+            ddc_link = os.path.join(conn_dir, "ddc")
+            if os.path.exists(ddc_link):
+                target = os.path.basename(os.path.realpath(ddc_link))
+                m = re.fullmatch(r"i2c-(\d+)", target)
+                if m:
+                    mapping[int(m.group(1))] = conn_name
+                    continue
+            for sub in glob.glob(os.path.join(conn_dir, "i2c-*")):
+                m = re.fullmatch(r"i2c-(\d+)", os.path.basename(sub))
+                if m:
+                    mapping[int(m.group(1))] = conn_name
+                    break
+    except OSError:
+        pass
+    return mapping
+
+
+def _native_i2c_read_edid_sync(bus: int) -> Optional[bytes]:
+    dev_path = f"/dev/i2c-{bus}"
+    fd = -1
+    try:
+        fd = os.open(dev_path, os.O_RDWR)
+        _i2c_set_slave(fd, DDC_EDID_ADDR)
+        os.write(fd, b"\x00")
+        data = os.read(fd, 128)
+        if len(data) >= 128 and data[:8] == EDID_MAGIC:
+            return data[:128]
+        return None
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _native_i2c_get_vcp_sync(
+    bus: int, sleep_multiplier: float = 0.5
+) -> Optional[Tuple[int, int]]:
+    dev_path = f"/dev/i2c-{bus}"
+    packet = build_ddc_get_vcp_packet(DDC_VCP_BRIGHTNESS)
+    wait_s = max(0.04, 0.06 * sleep_multiplier)
+
+    for attempt in range(2):
+        fd = -1
+        try:
+            fd = os.open(dev_path, os.O_RDWR)
+            _i2c_set_slave(fd, DDC_CI_ADDR)
+            os.write(fd, packet)
+            time.sleep(wait_s * (1.0 if attempt == 0 else 1.8))
+            reply = os.read(fd, 12)
+            parsed = parse_ddc_vcp_reply(reply, DDC_VCP_BRIGHTNESS)
+            if parsed is not None:
+                return parsed
+        except OSError:
+            pass
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if attempt == 0:
+            time.sleep(0.08)
+    return None
+
+
+def _native_i2c_set_vcp_sync(
+    bus: int, raw_value: int, sleep_multiplier: float = 0.5
+) -> Tuple[bool, str]:
+    dev_path = f"/dev/i2c-{bus}"
+    packet = build_ddc_set_vcp_packet(DDC_VCP_BRIGHTNESS, raw_value)
+    wait_s = max(0.04, 0.05 * sleep_multiplier)
+    last_err = ""
+
+    for attempt in range(2):
+        fd = -1
+        try:
+            fd = os.open(dev_path, os.O_RDWR)
+            _i2c_set_slave(fd, DDC_CI_ADDR)
+            os.write(fd, packet)
+            time.sleep(wait_s)
+            return (True, "")
+        except OSError as exc:
+            last_err = str(exc)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if attempt == 0:
+            time.sleep(0.1)
+    return (False, last_err or f"I2C write failed on {dev_path}")
+
+
+# ------------------------------------------------------------------
+# ddcutil output parsers
+# ------------------------------------------------------------------
 
 
 def parse_detect_output(stdout: str) -> List[Dict[str, Any]]:
@@ -165,46 +459,15 @@ def parse_detect_output(stdout: str) -> List[Dict[str, Any]]:
         bus = current.get("bus")
         if isinstance(bus, int) and bus >= 0 and bus not in seen_buses:
             seen_buses.add(bus)
-            mfg = _clean_field(current.get("manufacturer", ""))
-            model = _clean_field(current.get("model", ""))
-            serial = _clean_field(current.get("serial", ""))
-            connector = current.get("drm_connector", "").strip()
-            short_conn = _format_connector_name(connector)
-
-            if model and mfg and not model.upper().startswith(mfg.upper()):
-                name = model if len(model) >= 4 else f"{mfg} {model}"
-            elif model:
-                name = model
-            elif mfg and short_conn:
-                name = f"{mfg} ({short_conn})"
-            elif short_conn:
-                name = f"{short_conn} (Bus {bus})"
-            else:
-                name = f"Display {current['display_number']} (Bus {bus})"
-
-            if serial:
-                display_id = f"{mfg}:{model}:{serial}"
-            elif connector:
-                display_id = f"{connector}:{mfg}:{model}"
-            else:
-                display_id = f"bus:{bus}"
-
             displays.append(
-                {
-                    "id": display_id,
-                    "display_number": current["display_number"],
-                    "bus": bus,
-                    "name": name,
-                    "manufacturer": mfg,
-                    "model": model,
-                    "serial": serial,
-                    "drm_connector": short_conn or connector,
-                    "brightness": 50,
-                    "raw_value": 50,
-                    "max_value": 100,
-                    "ddc_supported": True,
-                    "error": None,
-                }
+                _build_display_entry(
+                    display_number=current["display_number"],
+                    bus=bus,
+                    drm_connector=current.get("drm_connector", ""),
+                    manufacturer=current.get("manufacturer", ""),
+                    model=current.get("model", ""),
+                    serial=current.get("serial", ""),
+                )
             )
         current = None
 
@@ -322,7 +585,6 @@ def sanitize_settings(raw: Any) -> Dict[str, Any]:
     if "step_size" in raw:
         step = clamp_int(raw["step_size"], 1, 25, DEFAULT_SETTINGS["step_size"])
         if step not in VALID_STEP_SIZES:
-            # Snap to closest valid step size
             step = min(VALID_STEP_SIZES, key=lambda s: abs(s - step))
         result["step_size"] = step
 
@@ -419,11 +681,26 @@ class Plugin:
                 return candidate
         return None
 
-    def _count_i2c_devices(self) -> int:
+    def _list_i2c_buses(self) -> List[int]:
+        buses: List[int] = []
         try:
-            return len(glob.glob("/dev/i2c-*"))
+            for dev in glob.glob("/dev/i2c-*"):
+                m = re.search(r"/dev/i2c-(\d+)$", dev)
+                if m:
+                    buses.append(int(m.group(1)))
         except OSError:
-            return 0
+            pass
+        return sorted(set(buses))
+
+    def _count_i2c_devices(self) -> int:
+        return len(self._list_i2c_buses())
+
+    def _get_backend_mode(self) -> str:
+        if self._find_ddcutil():
+            return "ddcutil"
+        if self._count_i2c_devices() > 0:
+            return "native_i2c"
+        return "none"
 
     def _is_root(self) -> bool:
         return hasattr(os, "geteuid") and os.geteuid() == 0
@@ -534,12 +811,66 @@ class Plugin:
             result.append(item)
         return result
 
+    async def _native_i2c_detect_displays(self) -> List[Dict[str, Any]]:
+        """
+        Pure-Python DDC/CI display discovery over /dev/i2c-*.
+        Used automatically when `ddcutil` is unavailable (e.g. stock SteamOS).
+        """
+        buses = self._list_i2c_buses()
+        if not buses:
+            return []
+        drm_map = await asyncio.to_thread(_map_drm_connectors_by_bus)
+        mult = float(self._settings.get("sleep_multiplier", 0.5))
+        found: List[Dict[str, Any]] = []
+        disp_num = 0
+
+        for bus in buses:
+            connector = drm_map.get(bus, "")
+            if connector and _is_internal_connector(connector):
+                continue
+
+            lock = self._get_bus_lock(bus)
+            async with lock:
+                edid_raw = await asyncio.to_thread(_native_i2c_read_edid_sync, bus)
+                if edid_raw is None:
+                    continue
+                edid_info = parse_edid(edid_raw)
+                if edid_info is None:
+                    continue
+
+                vcp = await asyncio.to_thread(_native_i2c_get_vcp_sync, bus, mult)
+                disp_num += 1
+                entry = _build_display_entry(
+                    display_number=disp_num,
+                    bus=bus,
+                    drm_connector=connector,
+                    manufacturer=edid_info["manufacturer"],
+                    model=edid_info["model"],
+                    serial=edid_info["serial"],
+                )
+                if vcp is not None:
+                    cur_raw, max_raw = vcp
+                    entry["raw_value"] = cur_raw
+                    entry["max_value"] = max_raw
+                    entry["brightness"] = raw_to_percent(cur_raw, max_raw)
+                    entry["ddc_supported"] = True
+                    entry["error"] = None
+                else:
+                    entry["ddc_supported"] = False
+                    entry["error"] = "DDC/CI brightness (VCP 0x10) not supported or disabled in OSD"
+                found.append(entry)
+
+        return found
+
     async def _query_bus_brightness(self, bus: int) -> Optional[Tuple[int, int]]:
         binary = self._find_ddcutil()
-        if not binary:
-            return None
-        mult = str(self._settings.get("sleep_multiplier", 0.5))
+        mult = float(self._settings.get("sleep_multiplier", 0.5))
         lock = self._get_bus_lock(bus)
+
+        if not binary:
+            async with lock:
+                return await asyncio.to_thread(_native_i2c_get_vcp_sync, bus, mult)
+
         async with lock:
             cmd = [
                 binary,
@@ -549,7 +880,7 @@ class Plugin:
                 str(bus),
                 "--terse",
                 "--sleep-multiplier",
-                mult,
+                str(mult),
             ]
             rc, stdout, stderr = await self._run_command(cmd, timeout=6.0)
             if rc != 0 and ("Unknown option" in stderr or "unrecognized option" in stderr.lower()):
@@ -560,9 +891,8 @@ class Plugin:
                 if parsed is not None:
                     return parsed
 
-            # Single retry with relaxed sleep multiplier for slow TVs/monitors
             await asyncio.sleep(0.15)
-            retry_mult = str(min(2.0, max(1.0, float(mult) * 1.5)))
+            retry_mult = str(min(2.0, max(1.0, mult * 1.5)))
             cmd_retry = [
                 binary,
                 "getvcp",
@@ -588,19 +918,31 @@ class Plugin:
             return None
 
     async def _apply_bus_brightness(self, bus: int, percent: int) -> bool:
-        binary = self._find_ddcutil()
-        if not binary:
-            self._last_error = "ddcutil binary not found"
-            return False
-
         disp = self._displays.get(bus)
         if disp is None:
             return False
 
         max_val = int(disp.get("max_value", 100) or 100)
         raw_val = percent_to_raw(percent, max_val)
-        mult = str(self._settings.get("sleep_multiplier", 0.5))
+        mult = float(self._settings.get("sleep_multiplier", 0.5))
+        binary = self._find_ddcutil()
         lock = self._get_bus_lock(bus)
+
+        if not binary:
+            async with lock:
+                ok, err_msg = await asyncio.to_thread(
+                    _native_i2c_set_vcp_sync, bus, raw_val, mult
+                )
+            if ok:
+                disp["raw_value"] = raw_val
+                disp["brightness"] = raw_to_percent(raw_val, max_val)
+                disp["error"] = None
+                self._last_error = None
+                return True
+            disp["error"] = err_msg[:200]
+            self._last_error = f"Bus {bus}: {err_msg[:200]}"
+            LOGGER.warning("native I2C setvcp 10 %s failed on bus %s: %s", raw_val, bus, err_msg)
+            return False
 
         async with lock:
             cmd = [
@@ -612,7 +954,7 @@ class Plugin:
                 str(bus),
                 "--noverify",
                 "--sleep-multiplier",
-                mult,
+                str(mult),
             ]
             rc, stdout, stderr = await self._run_command(cmd, timeout=6.0)
             if rc != 0 and ("Unknown option" in stderr or "unrecognized option" in stderr.lower()):
@@ -626,12 +968,11 @@ class Plugin:
                 self._last_error = None
                 return True
 
-            # Only retry if no newer target already superseded this one
             if bus in self._pending_targets:
                 return False
 
             await asyncio.sleep(0.12)
-            retry_mult = str(min(2.0, max(1.0, float(mult) * 1.5)))
+            retry_mult = str(min(2.0, max(1.0, mult * 1.5)))
             cmd_retry = [
                 binary,
                 "setvcp",
@@ -685,7 +1026,6 @@ class Plugin:
         max_b = int(self._settings.get("max_brightness", 100))
         clamped = clamp_int(percent, min_b, max_b, 50)
 
-        # Optimistic state update for snappy UI sync
         disp["brightness"] = clamped
         disp["raw_value"] = percent_to_raw(clamped, int(disp.get("max_value", 100) or 100))
 
@@ -725,11 +1065,39 @@ class Plugin:
         async with self._get_detect_lock():
             await self._ensure_i2c_dev()
             binary = self._find_ddcutil()
+
             if not binary:
-                self._displays.clear()
-                self._display_order.clear()
-                self._last_error = (
-                    "ddcutil is not installed. Install `ddcutil` via your system package manager."
+                if self._count_i2c_devices() == 0:
+                    self._displays.clear()
+                    self._display_order.clear()
+                    self._last_error = (
+                        "No /dev/i2c-* devices found and ddcutil is not installed. "
+                        "Ensure i2c-dev kernel module is available."
+                    )
+                    return await self.get_status()
+
+                # Pure-Python native I2C DDC/CI fallback (works on stock SteamOS!)
+                discovered = await self._native_i2c_detect_displays()
+                new_displays: Dict[int, Dict[str, Any]] = {}
+                new_order: List[int] = []
+                for item in discovered:
+                    bus = item["bus"]
+                    prev = self._displays.get(bus)
+                    if not item["ddc_supported"] and prev is not None and prev.get("ddc_supported"):
+                        item["raw_value"] = prev["raw_value"]
+                        item["max_value"] = prev["max_value"]
+                        item["brightness"] = prev["brightness"]
+                        item["ddc_supported"] = True
+                        item["error"] = "Temporary DDC read timeout"
+                    new_displays[bus] = item
+                    new_order.append(bus)
+
+                self._displays = new_displays
+                self._display_order = new_order
+                self._last_detect_ts = time.time()
+                self._last_error = None
+                LOGGER.info(
+                    "Detected %d display(s) via native I2C DDC/CI backend", len(new_order)
                 )
                 return await self.get_status()
 
@@ -750,12 +1118,11 @@ class Plugin:
                 return await self.get_status()
 
             parsed = parse_detect_output(stdout)
-            new_displays: Dict[int, Dict[str, Any]] = {}
-            new_order: List[int] = []
+            new_displays = {}
+            new_order = []
 
             for item in parsed:
                 bus = item["bus"]
-                # Preserve previous cached brightness if getvcp temporarily fails
                 prev = self._displays.get(bus)
                 vcp = await self._query_bus_brightness(bus)
                 if vcp is not None:
@@ -788,7 +1155,7 @@ class Plugin:
             else:
                 self._last_error = None
 
-            LOGGER.info("Detected %d DDC/CI display(s)", len(new_order))
+            LOGGER.info("Detected %d DDC/CI display(s) via ddcutil", len(new_order))
             return await self.get_status()
 
     async def get_status(self) -> Dict[str, Any]:
@@ -799,6 +1166,7 @@ class Plugin:
 
         return {
             "plugin_version": PLUGIN_VERSION,
+            "backend_mode": self._get_backend_mode(),
             "ddcutil_available": binary is not None,
             "ddcutil_path": binary,
             "ddcutil_version": self._ddcutil_version,
@@ -898,7 +1266,11 @@ class Plugin:
     async def _main(self) -> None:
         self._unloading = False
         self._load_settings()
-        LOGGER.info("Decky Brightness Control v%s starting", PLUGIN_VERSION)
+        LOGGER.info(
+            "Decky Brightness Control v%s starting (backend=%s)",
+            PLUGIN_VERSION,
+            self._get_backend_mode(),
+        )
         try:
             await self.refresh_displays()
         except Exception as exc:

@@ -49,13 +49,13 @@ export const PluginPanel: React.FC = () => {
   return (
     <>
       <PanelSection title={strings.externalDisplays}>
-        {status && !status.ddcutil_available && (
+        {status && status.backend_mode === "none" && (
           <PanelSectionRow>
             <Field label={strings.ddcutilMissing} description={strings.ddcutilMissingHint} />
           </PanelSectionRow>
         )}
 
-        {(!status || status.ddcutil_available) && !loading && displays.length === 0 && (
+        {(!status || status.backend_mode !== "none") && !loading && displays.length === 0 && (
           <PanelSectionRow>
             <Field label={strings.noDisplaysFound} description={strings.noDisplaysHint} />
           </PanelSectionRow>
@@ -245,8 +245,10 @@ export const PluginPanel: React.FC = () => {
         </PanelSectionRow>
         <PanelSectionRow>
           <Field label={strings.ddcutilLabel} bottomSeparator="none">
-            {status?.ddcutil_available
-              ? `v${status.ddcutil_version || "?"}`
+            {status?.backend_mode === "ddcutil"
+              ? `ddcutil v${status.ddcutil_version || "?"}`
+              : status?.backend_mode === "native_i2c"
+              ? strings.nativeI2cBackend
               : strings.notInstalled}
           </Field>
         </PanelSectionRow>
@@ -262,7 +264,7 @@ export const PluginPanel: React.FC = () => {
         </PanelSectionRow>
         <PanelSectionRow>
           <Field label={strings.versionLabel} bottomSeparator="none">
-            {status?.plugin_version ?? "1.0.0"}
+            {status?.plugin_version ?? "1.1.0"}
           </Field>
         </PanelSectionRow>
         {(status?.last_error || lastClientError) && (

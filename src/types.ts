@@ -28,8 +28,11 @@ export interface PluginSettings {
   enabled_displays: Record<string, boolean>;
 }
 
+export type BackendMode = "ddcutil" | "native_i2c" | "none";
+
 export interface PluginStatus {
   plugin_version: string;
+  backend_mode: BackendMode;
   ddcutil_available: boolean;
   ddcutil_path: string | null;
   ddcutil_version: string | null;

@@ -106,7 +106,7 @@ export class BrightnessStore {
       this.emit();
 
       // If backend has not detected yet (e.g. cold startup), trigger one scan
-      if (status.last_detect_ts === 0 && status.ddcutil_available) {
+      if (status.last_detect_ts === 0 && status.backend_mode !== "none") {
         void this.refreshDisplays();
       }
     } catch (err) {

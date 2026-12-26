@@ -1,5 +1,4 @@
 import asyncio
-import json
 import os
 import tempfile
 import unittest
@@ -14,14 +13,60 @@ if str(ROOT) not in sys.path:
 
 import main  # noqa: E402
 from main import (  # noqa: E402
+    EDID_MAGIC,
     Plugin,
     build_clean_env,
+    build_ddc_get_vcp_packet,
+    build_ddc_set_vcp_packet,
+    parse_ddc_vcp_reply,
     parse_detect_output,
+    parse_edid,
     parse_vcp_brightness,
     percent_to_raw,
     raw_to_percent,
     sanitize_settings,
 )
+
+
+def _make_fake_edid(mfg: str = "GSM", model: str = "LG HDR 4K", serial: str = "104NTMXEZ739") -> bytes:
+    buf = bytearray(128)
+    buf[0:8] = EDID_MAGIC
+    c1 = ord(mfg[0]) - 64
+    c2 = ord(mfg[1]) - 64
+    c3 = ord(mfg[2]) - 64
+    raw_mfg = (c1 << 10) | (c2 << 5) | c3
+    buf[8] = (raw_mfg >> 8) & 0xFF
+    buf[9] = raw_mfg & 0xFF
+
+    # Descriptor 1 at offset 54: Monitor Name (0xFC)
+    buf[54:59] = bytes([0, 0, 0, 0xFC, 0])
+    name_bytes = (model + "\n").encode("ascii")[:13].ljust(13, b" ")
+    buf[59:72] = name_bytes
+
+    # Descriptor 2 at offset 72: Monitor Serial (0xFF)
+    buf[72:77] = bytes([0, 0, 0, 0xFF, 0])
+    ser_bytes = (serial + "\n").encode("ascii")[:13].ljust(13, b" ")
+    buf[77:90] = ser_bytes
+    return bytes(buf)
+
+
+def _make_ddc_reply(cur: int, max_val: int, vcp: int = 0x10, result: int = 0x00) -> bytes:
+    body = [
+        0x6E,
+        0x88,
+        0x02,
+        result,
+        vcp,
+        0x00,
+        (max_val >> 8) & 0xFF,
+        max_val & 0xFF,
+        (cur >> 8) & 0xFF,
+        cur & 0xFF,
+    ]
+    chk = 0x50
+    for b in body:
+        chk ^= b
+    return bytes(body + [chk & 0xFF])
 
 
 class TestParsersAndHelpers(unittest.TestCase):
@@ -71,7 +116,6 @@ Display 2
         self.assertEqual(displays[0]["name"], "DELL U2723QE")
         self.assertEqual(displays[1]["bus"], 9)
         self.assertEqual(displays[1]["name"], "S95C")
-        # Serial was Unspecified -> should fall back to connector-based stable ID
         self.assertEqual(displays[1]["id"], "card1-HDMI-A-2:SAM:S95C")
 
     def test_parse_deduplicates_buses_and_handles_missing_model(self):
@@ -98,6 +142,33 @@ Display 2
         self.assertIsNone(parse_vcp_brightness("VCP 10 C 0 0"))
         self.assertIsNone(parse_vcp_brightness("DDC communication failed"))
 
+    def test_edid_and_native_ddc_packet_helpers(self):
+        edid = _make_fake_edid("GSM", "LG HDR 4K", "104NTMXEZ739")
+        parsed = parse_edid(edid)
+        self.assertEqual(
+            parsed, {"manufacturer": "GSM", "model": "LG HDR 4K", "serial": "104NTMXEZ739"}
+        )
+        self.assertIsNone(parse_edid(b"\x00" * 128))
+
+        get_pkt = build_ddc_get_vcp_packet(0x10)
+        self.assertEqual(get_pkt, bytes([0x51, 0x82, 0x01, 0x10, 0x6E ^ 0x51 ^ 0x82 ^ 0x01 ^ 0x10]))
+
+        set_pkt = build_ddc_set_vcp_packet(0x10, 75)
+        self.assertEqual(
+            set_pkt,
+            bytes([0x51, 0x84, 0x03, 0x10, 0x00, 75, 0x6E ^ 0x51 ^ 0x84 ^ 0x03 ^ 0x10 ^ 75]),
+        )
+
+        valid_reply = _make_ddc_reply(45, 100)
+        self.assertEqual(parse_ddc_vcp_reply(valid_reply), (45, 100))
+        self.assertEqual(parse_ddc_vcp_reply(_make_ddc_reply(128, 255)), (128, 255))
+        # Unsupported VCP result code 0x01 must return None
+        self.assertIsNone(parse_ddc_vcp_reply(_make_ddc_reply(45, 100, result=0x01)))
+        # Corrupt checksum must return None
+        corrupt = bytearray(valid_reply)
+        corrupt[-1] ^= 0xFF
+        self.assertIsNone(parse_ddc_vcp_reply(bytes(corrupt)))
+
     def test_percent_raw_conversion(self):
         self.assertEqual(raw_to_percent(45, 100), 45)
         self.assertEqual(raw_to_percent(128, 255), 50)
@@ -117,8 +188,8 @@ Display 2
             "enabled_displays": {"ok": False, 123: True, "badval": "nope"},
         }
         clean = sanitize_settings(bad)
-        self.assertTrue(clean["inject_in_qam"])  # invalid string ignored -> default True
-        self.assertEqual(clean["step_size"], 5)  # snapped to closest valid step
+        self.assertTrue(clean["inject_in_qam"])
+        self.assertEqual(clean["step_size"], 5)
         self.assertEqual(clean["sleep_multiplier"], 0.5)
         self.assertLess(clean["min_brightness"], clean["max_brightness"])
         self.assertEqual(clean["enabled_displays"], {"ok": False})
@@ -178,27 +249,69 @@ class TestPluginAsyncBehavior(unittest.IsolatedAsyncioTestCase):
             if "setvcp" in args:
                 val = int(args[args.index("10") + 1])
                 set_calls.append(val)
-                await asyncio.sleep(0.03)  # simulate real I2C latency
+                await asyncio.sleep(0.03)
                 return (0, "", "")
             return (0, "", "")
 
         self.plugin._run_command = fake_run  # type: ignore[method-assign]
         status = await self.plugin.refresh_displays()
+        self.assertEqual(status["backend_mode"], "ddcutil")
         self.assertEqual(len(status["displays"]), 1)
         self.assertEqual(status["displays"][0]["brightness"], 45)
 
-        # Rapidly push 40 updates like holding D-pad Right
         for v in range(46, 86):
             res = await self.plugin.set_brightness(8, v)
             self.assertTrue(res["ok"])
             self.assertEqual(res["brightness"], v)
 
         await self.plugin._flush_bus_workers(timeout=3.0)
-
-        # Must coalesce dramatically AND end on exact final target (85)
         self.assertLess(len(set_calls), 10)
         self.assertEqual(set_calls[-1], 85)
         self.assertEqual(self.plugin._displays[8]["brightness"], 85)
+
+    async def test_native_i2c_fallback_when_ddcutil_missing(self):
+        native_plugin = Plugin(settings_dir=Path(self.tmpdir.name))
+        writes = []
+        try:
+            with (
+                patch.object(native_plugin, "_find_ddcutil", return_value=None),
+                patch.object(native_plugin, "_list_i2c_buses", return_value=[2, 8]),
+                patch.object(
+                    main,
+                    "_map_drm_connectors_by_bus",
+                    return_value={2: "card0-eDP-1", 8: "card0-HDMI-A-3"},
+                ),
+                patch.object(
+                    main,
+                    "_native_i2c_read_edid_sync",
+                    side_effect=lambda bus: _make_fake_edid("GSM", "LG HDR 4K", "SER8") if bus == 8 else None,
+                ),
+                patch.object(
+                    main,
+                    "_native_i2c_get_vcp_sync",
+                    side_effect=lambda bus, mult=0.5: (62, 100) if bus == 8 else None,
+                ),
+                patch.object(
+                    main,
+                    "_native_i2c_set_vcp_sync",
+                    side_effect=lambda bus, val, mult=0.5: (writes.append((bus, val)) or True, ""),
+                ),
+            ):
+                status = await native_plugin.refresh_displays()
+                self.assertEqual(status["backend_mode"], "native_i2c")
+                self.assertFalse(status["ddcutil_available"])
+                # eDP-1 (bus 2) must be skipped; only HDMI-A-3 (bus 8) discovered
+                self.assertEqual(len(status["displays"]), 1)
+                self.assertEqual(status["displays"][0]["bus"], 8)
+                self.assertEqual(status["displays"][0]["name"], "LG HDR 4K")
+                self.assertEqual(status["displays"][0]["brightness"], 62)
+
+                res = await native_plugin.set_brightness(8, 35)
+                self.assertTrue(res["ok"])
+                await native_plugin._flush_bus_workers(timeout=3.0)
+                self.assertEqual(writes, [(8, 35)])
+        finally:
+            await native_plugin._unload()
 
     async def test_transient_retry_and_old_ddcutil_flag_fallback(self):
         attempts = {"count": 0}
@@ -267,7 +380,6 @@ Display 3
         await self.plugin.refresh_displays()
         self.assertFalse(self.plugin._displays[9]["ddc_supported"])
 
-        # Disable MonB
         await self.plugin.update_settings({"enabled_displays": {"LG:MonB:BBB": False}})
         res = await self.plugin.set_all_brightness(80)
         await self.plugin._flush_bus_workers(timeout=3.0)
@@ -279,7 +391,6 @@ Display 3
         await self.plugin.update_settings(
             {"min_brightness": 10, "max_brightness": 90, "step_size": 10, "inject_in_qam": False}
         )
-        # Reload in a fresh Plugin instance
         p2 = Plugin(settings_dir=Path(self.tmpdir.name))
         p2._load_settings()
         self.assertEqual(p2._settings["min_brightness"], 10)
@@ -287,25 +398,37 @@ Display 3
         self.assertEqual(p2._settings["step_size"], 10)
         self.assertFalse(p2._settings["inject_in_qam"])
 
-        # Invalid bus rejected cleanly
         res = await self.plugin.set_brightness("not-a-bus", 50)  # type: ignore[arg-type]
         self.assertFalse(res["ok"])
-
         await p2._unload()
 
-    async def test_live_readonly_ddcutil_if_available(self):
-        """Read-only smoke test against real ddcutil on this machine (never writes brightness)."""
+    async def test_live_readonly_ddcutil_and_native_i2c_match(self):
+        """
+        Read-only smoke test against real hardware on this machine (NEVER writes brightness).
+        Verifies BOTH ddcutil and pure-Python native I2C fallback return identical display & brightness!
+        """
         real_plugin = Plugin(settings_dir=Path(self.tmpdir.name))
         try:
             if not real_plugin._find_ddcutil():
                 self.skipTest("ddcutil not installed on host")
-            status = await real_plugin.refresh_displays()
-            self.assertTrue(status["ddcutil_available"])
-            self.assertEqual(status["plugin_version"], "1.0.0")
-            for disp in status["displays"]:
-                if disp["ddc_supported"]:
-                    self.assertGreaterEqual(disp["brightness"], 0)
-                    self.assertLessEqual(disp["brightness"], 100)
+            status_ddc = await real_plugin.refresh_displays()
+            self.assertEqual(status_ddc["plugin_version"], "1.1.0")
+            self.assertEqual(status_ddc["backend_mode"], "ddcutil")
+
+            # Also verify pure-Python native I2C fallback reads the exact same display(s)
+            native_plugin = Plugin(settings_dir=Path(self.tmpdir.name))
+            try:
+                with patch.object(native_plugin, "_find_ddcutil", return_value=None):
+                    status_native = await native_plugin.refresh_displays()
+                self.assertEqual(status_native["backend_mode"], "native_i2c")
+                ddc_supported = [d for d in status_ddc["displays"] if d["ddc_supported"]]
+                native_supported = [d for d in status_native["displays"] if d["ddc_supported"]]
+                self.assertEqual(len(native_supported), len(ddc_supported))
+                for d_ddc, d_nat in zip(ddc_supported, native_supported):
+                    self.assertEqual(d_nat["bus"], d_ddc["bus"])
+                    self.assertEqual(d_nat["brightness"], d_ddc["brightness"])
+            finally:
+                await native_plugin._unload()
         finally:
             await real_plugin._unload()
 

@@ -38,6 +38,7 @@ interface Strings {
   statusFallback: string;
   versionLabel: string;
   ddcutilLabel: string;
+  nativeI2cBackend: string;
   i2cLabel: string;
   permissionsLabel: string;
   notInstalled: string;
@@ -88,7 +89,8 @@ const EN: Strings = {
   statusPending: "Waiting for QAM...",
   statusFallback: "Unavailable (use plugin tab)",
   versionLabel: "Version",
-  ddcutilLabel: "ddcutil",
+  ddcutilLabel: "DDC backend",
+  nativeI2cBackend: "Native I2C (built-in)",
   i2cLabel: "I2C buses",
   permissionsLabel: "Backend mode",
   notInstalled: "Not installed",
@@ -139,7 +141,8 @@ const ES: Strings = {
   statusPending: "Esperando al menú QAM...",
   statusFallback: "No disponible (usa esta pestaña)",
   versionLabel: "Versión",
-  ddcutilLabel: "ddcutil",
+  ddcutilLabel: "Motor DDC",
+  nativeI2cBackend: "I2C nativo (integrado)",
   i2cLabel: "Buses I2C",
   permissionsLabel: "Modo backend",
   notInstalled: "No instalado",

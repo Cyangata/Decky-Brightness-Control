@@ -65,6 +65,6 @@ with zipfile.ZipFile(zip_path, "r") as zf:
     pkg_meta = json.loads(zf.read("decky-brightness-control/package.json"))
     assert plugin_meta["name"] == "Decky Brightness Control", plugin_meta
     assert plugin_meta["api_version"] == 1, plugin_meta
-    assert pkg_meta["version"] == "1.0.0", pkg_meta
+    assert pkg_meta["version"] == "1.1.0", pkg_meta
     print(f"ZIP verified OK: {plugin_meta['name']} v{pkg_meta['version']} ({len(names)} entries)")
 PY
