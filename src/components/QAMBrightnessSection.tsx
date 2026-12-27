@@ -1,7 +1,7 @@
 import React from "react";
 import { ButtonItem, PanelSection, PanelSectionRow, SliderField } from "@decky/ui";
 import { getNativeBrightnessSectionTitle, getStrings } from "../i18n";
-import { brightnessStore, useBrightnessStore } from "../store";
+import { brightnessStore, clampSliderValue, useBrightnessStore } from "../store";
 import { DEFAULT_SETTINGS } from "../types";
 import { BrightnessIcon } from "./BrightnessIcon";
 
@@ -25,7 +25,7 @@ export const QAMBrightnessSection: React.FC = () => {
     }
   }, [unmounted]);
 
-  // Optional check: detect if Steam already rendered a built-in brightness section
+  // Detect whether Steam already rendered a built-in brightness section (never self-locks)
   React.useEffect(() => {
     if (!settings.hide_when_native_brightness) {
       setNativeBrightnessPresent(false);
@@ -63,8 +63,9 @@ export const QAMBrightnessSection: React.FC = () => {
     return null;
   }
 
+  // Keep zero-height marker mounted when hidden by native brightness so re-checks work
   if (settings.hide_when_native_brightness && nativeBrightnessPresent) {
-    return null;
+    return <span ref={markerRef} style={{ display: "none" }} />;
   }
 
   const activeDisplays = (status?.displays ?? []).filter(
@@ -95,12 +96,17 @@ export const QAMBrightnessSection: React.FC = () => {
   }
 
   const useUnified = settings.sync_all_displays || activeDisplays.length === 1;
-  const unifiedValue =
+  const rawUnified =
     activeDisplays.length === 1
       ? activeDisplays[0].brightness
       : Math.round(
           activeDisplays.reduce((acc, d) => acc + d.brightness, 0) / activeDisplays.length
         );
+  const unifiedValue = clampSliderValue(
+    rawUnified,
+    settings.min_brightness,
+    settings.max_brightness
+  );
 
   return (
     <div data-decky-brightness-section="true">
@@ -133,7 +139,11 @@ export const QAMBrightnessSection: React.FC = () => {
                 label={display.name}
                 layout="below"
                 icon={<BrightnessIcon size="1.15em" />}
-                value={display.brightness}
+                value={clampSliderValue(
+                  display.brightness,
+                  settings.min_brightness,
+                  settings.max_brightness
+                )}
                 min={settings.min_brightness}
                 max={settings.max_brightness}
                 step={settings.step_size}

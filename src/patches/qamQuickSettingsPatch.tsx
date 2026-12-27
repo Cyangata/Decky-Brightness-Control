@@ -329,6 +329,21 @@ function collectCandidateDocuments(): Document[] {
 }
 
 function discoverQAMTabPanelMemo(): DiscoveredTabPanelMemo | null {
+  let memoComponent: { type: (...args: any[]) => any; compare?: any } | null = null;
+  const fiberSet = new Set<any>();
+
+  const mergeResult = (found: DiscoveredTabPanelMemo | null): void => {
+    if (!found) return;
+    if (!memoComponent) {
+      memoComponent = found.memoComponent;
+    }
+    if (found.memoComponent === memoComponent) {
+      for (const f of found.fibers) {
+        fiberSet.add(f);
+      }
+    }
+  };
+
   // Strategy 1: Steam Gamepad Navigation Tree -> QuickAccess-NA root element
   try {
     const trees = getGamepadNavigationTrees?.();
@@ -336,16 +351,14 @@ function discoverQAMTabPanelMemo(): DiscoveredTabPanelMemo | null {
       const qamTree = trees.find((t: any) => t?.m_ID === "QuickAccess-NA");
       const el = qamTree?.Root?.Element;
       if (el) {
-        const fiber = getFiberFromElement(el);
-        const found = findTabPanelMemoInFiber(fiber);
-        if (found) return found;
+        mergeResult(findTabPanelMemoInFiber(getFiberFromElement(el)));
       }
     }
   } catch {
     // ignore and try Strategy 2
   }
 
-  // Strategy 2 & 3: Search Steam UI documents for #QuickAccess-Menu, #MainNavMenu-Rest, #root
+  // Strategy 2 & 3: Search all Steam UI documents (Embedded + BrowserView QAM)
   const docs = collectCandidateDocuments();
   const selectors = ["QuickAccess-Menu", "MainNavMenu-Rest", "root"];
   for (const doc of docs) {
@@ -353,16 +366,17 @@ function discoverQAMTabPanelMemo(): DiscoveredTabPanelMemo | null {
       try {
         const el = doc.getElementById(id);
         if (!el) continue;
-        const fiber = getFiberFromElement(el);
-        const found = findTabPanelMemoInFiber(fiber);
-        if (found) return found;
+        mergeResult(findTabPanelMemoInFiber(getFiberFromElement(el)));
       } catch {
         // continue
       }
     }
   }
 
-  return null;
+  if (!memoComponent) {
+    return null;
+  }
+  return { memoComponent, fibers: Array.from(fiberSet) };
 }
 
 /**

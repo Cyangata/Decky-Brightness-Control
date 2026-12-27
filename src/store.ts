@@ -1,6 +1,8 @@
 import React from "react";
 import {
+  apiCheckForUpdates,
   apiGetStatus,
+  apiInstallLatestUpdate,
   apiRefreshDisplays,
   apiSetAllBrightness,
   apiSetBrightness,
@@ -13,6 +15,8 @@ import {
   PluginSettings,
   PluginStatus,
   StoreSnapshot,
+  UpdateCheckResult,
+  UpdateInstallResult,
 } from "./types";
 
 type Listener = () => void;
@@ -21,6 +25,11 @@ const THROTTLE_MS = 60;
 const STALE_REFRESH_MS = 15000;
 const ACTIVE_DRAG_GRACE_MS = 1200;
 
+export function clampSliderValue(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
 export class BrightnessStore {
   private status: PluginStatus | null = null;
   private loading = true;
@@ -28,6 +37,11 @@ export class BrightnessStore {
   private unmounted = false;
   private patchState: PatchState = "pending";
   private lastClientError: string | null = null;
+
+  private updateInfo: UpdateCheckResult | null = null;
+  private checkingUpdate = false;
+  private installingUpdate = false;
+  private updateInstallResult: UpdateInstallResult | null = null;
 
   private listeners = new Set<Listener>();
   private snapshot: StoreSnapshot;
@@ -51,6 +65,10 @@ export class BrightnessStore {
       unmounted: this.unmounted,
       patchState: this.patchState,
       lastClientError: this.lastClientError,
+      updateInfo: this.updateInfo,
+      checkingUpdate: this.checkingUpdate,
+      installingUpdate: this.installingUpdate,
+      updateInstallResult: this.updateInstallResult,
     };
   }
 
@@ -105,7 +123,6 @@ export class BrightnessStore {
       this.lastRefreshMs = status.last_detect_ts > 0 ? status.last_detect_ts * 1000 : 0;
       this.emit();
 
-      // If backend has not detected yet (e.g. cold startup), trigger one scan
       if (status.last_detect_ts === 0 && status.backend_mode !== "none") {
         void this.refreshDisplays();
       }
@@ -124,7 +141,6 @@ export class BrightnessStore {
     try {
       const status = await apiRefreshDisplays();
       if (this.unmounted) return;
-      // If user actively dragged a slider during scan, keep their latest optimistic values
       if (Date.now() - this.lastUserWriteMs < ACTIVE_DRAG_GRACE_MS && this.status) {
         const currentByBus = new Map(this.status.displays.map((d) => [d.bus, d.brightness]));
         status.displays = status.displays.map((d) => {
@@ -157,8 +173,7 @@ export class BrightnessStore {
 
   private clampBrightness(value: number): number {
     const s = this.getSettings();
-    const rounded = Math.round(value);
-    return Math.max(s.min_brightness, Math.min(s.max_brightness, rounded));
+    return clampSliderValue(value, s.min_brightness, s.max_brightness);
   }
 
   public setDisplayBrightness(bus: number, value: number): void {
@@ -257,6 +272,67 @@ export class BrightnessStore {
       }
     } catch (err) {
       console.warn("[DeckyBrightnessControl] update_settings failed:", err);
+    }
+  }
+
+  public async checkForUpdates(): Promise<void> {
+    if (this.unmounted || this.checkingUpdate || this.installingUpdate) return;
+    this.checkingUpdate = true;
+    this.updateInstallResult = null;
+    this.emit();
+    try {
+      const res = await apiCheckForUpdates();
+      if (this.unmounted) return;
+      this.updateInfo = res;
+    } catch (err) {
+      if (this.unmounted) return;
+      this.updateInfo = {
+        ok: false,
+        current_version: this.status?.plugin_version ?? "1.2.0",
+        latest_version: null,
+        tag_name: null,
+        release_name: null,
+        release_url: "https://github.com/Cyangata/Decky-Brightness-Control/releases",
+        download_url: null,
+        asset_name: null,
+        asset_size: 0,
+        update_available: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      if (!this.unmounted) {
+        this.checkingUpdate = false;
+        this.emit();
+      }
+    }
+  }
+
+  public async installLatestUpdate(): Promise<void> {
+    if (this.unmounted || this.installingUpdate) return;
+    this.installingUpdate = true;
+    this.updateInstallResult = null;
+    this.emit();
+    try {
+      const res = await apiInstallLatestUpdate();
+      if (this.unmounted) return;
+      this.updateInstallResult = res;
+      if (res.ok && res.installed_version && this.updateInfo) {
+        this.updateInfo = { ...this.updateInfo, update_available: false };
+      }
+    } catch (err) {
+      if (this.unmounted) return;
+      this.updateInstallResult = {
+        ok: false,
+        installed_version: null,
+        files_updated: 0,
+        reload_required: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      if (!this.unmounted) {
+        this.installingUpdate = false;
+        this.emit();
+      }
     }
   }
 

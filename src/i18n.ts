@@ -44,6 +44,16 @@ interface Strings {
   notInstalled: string;
   ddcUnsupported: string;
   allDisplays: string;
+  updatesSection: string;
+  checkForUpdates: string;
+  checkingUpdates: string;
+  installUpdate: string;
+  installingUpdate: string;
+  upToDate: string;
+  updateAvailableLabel: string;
+  updateInstalledTitle: string;
+  updateInstalledDesc: string;
+  updateErrorLabel: string;
 }
 
 const EN: Strings = {
@@ -96,6 +106,16 @@ const EN: Strings = {
   notInstalled: "Not installed",
   ddcUnsupported: "DDC/CI brightness unsupported",
   allDisplays: "All Displays",
+  updatesSection: "Updates (GitHub Releases)",
+  checkForUpdates: "Check for Updates",
+  checkingUpdates: "Checking GitHub...",
+  installUpdate: "Install Update",
+  installingUpdate: "Downloading & installing...",
+  upToDate: "You are on the latest version",
+  updateAvailableLabel: "Update available",
+  updateInstalledTitle: "Update installed",
+  updateInstalledDesc: "Reload the plugin in Decky Settings or restart Decky to activate the new version.",
+  updateErrorLabel: "Update check failed",
 };
 
 const ES: Strings = {
@@ -148,6 +168,16 @@ const ES: Strings = {
   notInstalled: "No instalado",
   ddcUnsupported: "Brillo DDC/CI no soportado",
   allDisplays: "Todas las pantallas",
+  updatesSection: "Actualizaciones (GitHub)",
+  checkForUpdates: "Buscar actualizaciones",
+  checkingUpdates: "Consultando GitHub...",
+  installUpdate: "Instalar actualización",
+  installingUpdate: "Descargando e instalando...",
+  upToDate: "Ya tienes la última versión",
+  updateAvailableLabel: "Actualización disponible",
+  updateInstalledTitle: "Actualización instalada",
+  updateInstalledDesc: "Recarga el plugin en Ajustes de Decky o reinicia Decky para aplicar la nueva versión.",
+  updateErrorLabel: "Error al actualizar",
 };
 
 const DICTIONARIES: Record<LocaleKey, Strings> = { en: EN, es: ES };

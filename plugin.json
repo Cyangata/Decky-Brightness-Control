@@ -6,6 +6,6 @@
   "publish": {
     "tags": ["utility", "brightness", "ddc", "display", "monitor"],
     "description": "Control brightness of external monitors and TVs via DDC/CI directly above the Volume and Microphone sliders in Steam's Quick Access Menu.",
-    "image": "https://raw.githubusercontent.com/Cyangata/Decky-Brightness-Control/main/assets/banner.jpg"
+    "image": "https://raw.githubusercontent.com/Cyangata/Decky-Brightness-Control/main/assets/readme-icon.png"
   }
 }

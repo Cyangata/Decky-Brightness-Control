@@ -9,16 +9,27 @@ import {
   ToggleField,
 } from "@decky/ui";
 import { getStrings } from "../i18n";
-import { brightnessStore, useBrightnessStore } from "../store";
+import { brightnessStore, clampSliderValue, useBrightnessStore } from "../store";
 import { DEFAULT_SETTINGS } from "../types";
 import { BrightnessIcon } from "./BrightnessIcon";
 
 /**
- * Full configuration, display management, and diagnostics panel inside Decky's plugin list.
- * Also provides direct brightness sliders as a reliable fallback.
+ * Full configuration, display management, diagnostics, and built-in GitHub Release
+ * updater panel inside Decky's plugin list. Also provides direct brightness sliders
+ * as a reliable fallback.
  */
 export const PluginPanel: React.FC = () => {
-  const { status, loading, refreshing, patchState, lastClientError } = useBrightnessStore();
+  const {
+    status,
+    loading,
+    refreshing,
+    patchState,
+    lastClientError,
+    updateInfo,
+    checkingUpdate,
+    installingUpdate,
+    updateInstallResult,
+  } = useBrightnessStore();
   const strings = getStrings();
   const settings = status?.settings ?? DEFAULT_SETTINGS;
   const displays = status?.displays ?? [];
@@ -68,7 +79,11 @@ export const PluginPanel: React.FC = () => {
               description={`${display.drm_connector || `Bus ${display.bus}`} • /dev/i2c-${display.bus}`}
               layout="below"
               icon={<BrightnessIcon size="1.1em" />}
-              value={display.brightness}
+              value={clampSliderValue(
+                display.brightness,
+                settings.min_brightness,
+                settings.max_brightness
+              )}
               min={settings.min_brightness}
               max={settings.max_brightness}
               step={settings.step_size}
@@ -209,7 +224,11 @@ export const PluginPanel: React.FC = () => {
         <PanelSectionRow>
           <SliderField
             label={strings.minBrightness}
-            value={settings.min_brightness}
+            value={clampSliderValue(
+              settings.min_brightness,
+              0,
+              Math.min(50, settings.max_brightness - 10)
+            )}
             min={0}
             max={Math.min(50, settings.max_brightness - 10)}
             step={5}
@@ -224,7 +243,11 @@ export const PluginPanel: React.FC = () => {
         <PanelSectionRow>
           <SliderField
             label={strings.maxBrightness}
-            value={settings.max_brightness}
+            value={clampSliderValue(
+              settings.max_brightness,
+              Math.max(50, settings.min_brightness + 10),
+              100
+            )}
             min={Math.max(50, settings.min_brightness + 10)}
             max={100}
             step={5}
@@ -235,6 +258,73 @@ export const PluginPanel: React.FC = () => {
             }
           />
         </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title={strings.updatesSection}>
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={checkingUpdate || installingUpdate}
+            onClick={() => void brightnessStore.checkForUpdates()}
+          >
+            {checkingUpdate ? strings.checkingUpdates : strings.checkForUpdates}
+          </ButtonItem>
+        </PanelSectionRow>
+
+        {updateInfo && updateInfo.ok && !updateInfo.update_available && !updateInstallResult && (
+          <PanelSectionRow>
+            <Field
+              label={strings.upToDate}
+              description={`v${updateInfo.current_version}`}
+              bottomSeparator="none"
+            />
+          </PanelSectionRow>
+        )}
+
+        {updateInfo && updateInfo.ok && updateInfo.update_available && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={installingUpdate}
+              description={`${strings.updateAvailableLabel}: v${updateInfo.latest_version}`}
+              onClick={() => void brightnessStore.installLatestUpdate()}
+            >
+              {installingUpdate
+                ? strings.installingUpdate
+                : `${strings.installUpdate} (v${updateInfo.latest_version})`}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+
+        {updateInfo && !updateInfo.ok && updateInfo.error && (
+          <PanelSectionRow>
+            <Field
+              label={strings.updateErrorLabel}
+              description={updateInfo.error}
+              bottomSeparator="none"
+            />
+          </PanelSectionRow>
+        )}
+
+        {updateInstallResult && updateInstallResult.ok && updateInstallResult.reload_required && (
+          <PanelSectionRow>
+            <Field
+              label={`${strings.updateInstalledTitle} (v${updateInstallResult.installed_version})`}
+              description={strings.updateInstalledDesc}
+              bottomSeparator="none"
+            />
+          </PanelSectionRow>
+        )}
+
+        {updateInstallResult && !updateInstallResult.ok && updateInstallResult.error && (
+          <PanelSectionRow>
+            <Field
+              label={strings.updateErrorLabel}
+              description={updateInstallResult.error}
+              bottomSeparator="none"
+            />
+          </PanelSectionRow>
+        )}
       </PanelSection>
 
       <PanelSection title={strings.diagnostics}>
@@ -264,7 +354,7 @@ export const PluginPanel: React.FC = () => {
         </PanelSectionRow>
         <PanelSectionRow>
           <Field label={strings.versionLabel} bottomSeparator="none">
-            {status?.plugin_version ?? "1.1.0"}
+            {status?.plugin_version ?? "1.2.0"}
           </Field>
         </PanelSectionRow>
         {(status?.last_error || lastClientError) && (

@@ -1,5 +1,10 @@
 import { callable } from "@decky/api";
-import { PluginSettings, PluginStatus } from "./types";
+import {
+  PluginSettings,
+  PluginStatus,
+  UpdateCheckResult,
+  UpdateInstallResult,
+} from "./types";
 
 export const apiGetStatus = callable<[], PluginStatus>("get_status");
 export const apiRefreshDisplays = callable<[], PluginStatus>("refresh_displays");
@@ -19,3 +24,5 @@ export const apiUpdateSettings = callable<
   [patch: Partial<PluginSettings>],
   { ok: boolean; settings: PluginSettings; error?: string }
 >("update_settings");
+export const apiCheckForUpdates = callable<[], UpdateCheckResult>("check_for_updates");
+export const apiInstallLatestUpdate = callable<[], UpdateInstallResult>("install_latest_update");

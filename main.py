@@ -1,30 +1,43 @@
 """
-Decky Brightness Control v1.1.0 - Backend
+Decky Brightness Control v1.2.0 - Backend
 Controls external monitor and TV brightness via DDC/CI.
 Primary backend: ddcutil (when installed, e.g. Bazzite / desktop Linux).
 Fallback backend: pure-Python VESA DDC/CI over /dev/i2c-* (zero external
 dependencies, works out of the box on stock SteamOS / docked Steam Deck).
+Includes a hardened GitHub Releases self-updater with strict host allowlisting,
+TLS verification, Zip-Slip/symlink defenses, and atomic file replacement.
 """
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import fcntl
 import glob
+import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
+import ssl
+import stat
+import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
     import decky  # type: ignore
 
     LOGGER: logging.Logger = decky.logger
     SETTINGS_DIR = Path(decky.DECKY_PLUGIN_SETTINGS_DIR)
+    PLUGIN_DIR = Path(decky.DECKY_PLUGIN_DIR)
 except ImportError:
     LOGGER = logging.getLogger("DeckyBrightnessControl")
     if not LOGGER.handlers:
@@ -35,8 +48,36 @@ except ImportError:
             os.path.join(os.path.expanduser("~"), ".config", "decky-brightness-control"),
         )
     )
+    PLUGIN_DIR = Path(os.environ.get("DECKY_PLUGIN_DIR", str(Path(__file__).resolve().parent)))
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_NAME = "Decky Brightness Control"
+PLUGIN_VERSION = "1.2.0"
+
+# GitHub Releases self-updater security constants (strictly hardcoded)
+GITHUB_OWNER = "Cyangata"
+GITHUB_REPO = "Decky-Brightness-Control"
+GITHUB_LATEST_RELEASE_URL = (
+    f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
+)
+GITHUB_DOWNLOAD_PREFIX = (
+    f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/"
+)
+ALLOWED_API_HOSTS = frozenset({"api.github.com"})
+ALLOWED_DOWNLOAD_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
+MAX_API_RESPONSE_BYTES = 512 * 1024  # 512 KB
+MAX_UPDATE_ZIP_BYTES = 10 * 1024 * 1024  # 10 MB compressed
+MAX_UPDATE_UNCOMPRESSED_BYTES = 25 * 1024 * 1024  # 25 MB uncompressed
+MAX_UPDATE_ZIP_ENTRIES = 200
+MAX_SETTINGS_FILE_BYTES = 256 * 1024  # 256 KB
+MAX_ENABLED_DISPLAYS = 64
 
 # Linux I2C ioctl constants & VESA DDC/CI addresses
 I2C_SLAVE = 0x0703
@@ -46,6 +87,7 @@ DDC_CI_ADDR = 0x37
 DDC_VCP_BRIGHTNESS = 0x10
 EDID_MAGIC = b"\x00\xff\xff\xff\xff\xff\xff\x00"
 INTERNAL_CONNECTOR_PREFIXES = ("edp", "lvds", "dsi")
+MAX_I2C_BUS = 255
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "inject_in_qam": True,
@@ -63,10 +105,10 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 VALID_STEP_SIZES = (1, 2, 5, 10)
 DDCUTIL_SEARCH_PATHS = (
     "/usr/bin/ddcutil",
-    "/usr/local/bin/ddcutil",
-    "/bin/ddcutil",
     "/usr/sbin/ddcutil",
+    "/bin/ddcutil",
     "/sbin/ddcutil",
+    "/usr/local/bin/ddcutil",
 )
 MODPROBE_SEARCH_PATHS = (
     "/usr/sbin/modprobe",
@@ -85,15 +127,23 @@ _RE_VERBOSE_MFG = re.compile(r"Mfg\s+id:\s*([A-Za-z0-9_-]+)", re.IGNORECASE)
 _RE_VERBOSE_MODEL = re.compile(r"Model:\s*(.+?)\s*$", re.IGNORECASE)
 _RE_VERBOSE_SERIAL = re.compile(r"Serial\s+number:\s*(.+?)\s*$", re.IGNORECASE)
 
-# Terse getvcp: "VCP 10 C 45 100"
 _RE_VCP_TERSE = re.compile(
     r"\bVCP\s+(?:0x)?10\s+[A-Za-z]+\s+(\d+)\s+(\d+)\b", re.IGNORECASE
 )
-# Verbose getvcp: "VCP code 0x10 (Brightness): current value = 45, max value = 100"
 _RE_VCP_VERBOSE = re.compile(
     r"current\s+value\s*=\s*(\d+)\s*,\s*max\s+value\s*=\s*(\d+)", re.IGNORECASE
 )
 _RE_DDCUTIL_VERSION = re.compile(r"ddcutil\s+(\d+\.\d+(?:\.\d+)?)", re.IGNORECASE)
+_RE_SEMVER = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_RE_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def sanitize_text(text: Any, max_len: int = 200) -> str:
+    """Strip ASCII control characters and bound string length for safe logging/UI."""
+    if not isinstance(text, str):
+        return ""
+    cleaned = _RE_CONTROL_CHARS.sub(" ", text).strip()
+    return cleaned[:max_len]
 
 
 def build_clean_env() -> Dict[str, str]:
@@ -115,21 +165,39 @@ def build_clean_env() -> Dict[str, str]:
 
 
 def clamp_int(value: Any, low: int, high: int, default: int) -> int:
+    if isinstance(value, bool):
+        return default
     try:
-        num = int(round(float(value)))
+        num_f = float(value)
     except (TypeError, ValueError):
         return default
-    return max(low, min(high, num))
+    if not math.isfinite(num_f):
+        return default
+    return max(low, min(high, int(round(num_f))))
 
 
 def clamp_float(value: Any, low: float, high: float, default: float) -> float:
+    if isinstance(value, bool):
+        return default
     try:
         num = float(value)
     except (TypeError, ValueError):
         return default
-    if num != num:  # NaN guard
+    if not math.isfinite(num):
         return default
     return max(low, min(high, num))
+
+
+def parse_bus_id(bus: Any) -> Optional[int]:
+    """Strictly parse a Linux I2C bus integer (0..255), rejecting bools/NaNs."""
+    if isinstance(bus, bool):
+        return None
+    if isinstance(bus, int):
+        return bus if 0 <= bus <= MAX_I2C_BUS else None
+    if isinstance(bus, str) and bus.isdigit():
+        val = int(bus)
+        return val if 0 <= val <= MAX_I2C_BUS else None
+    return None
 
 
 def raw_to_percent(current_value: int, max_value: int) -> int:
@@ -146,8 +214,43 @@ def percent_to_raw(percent: int, max_value: int) -> int:
     return clamp_int(round((clamped_pct * max_value) / 100.0), 0, max_value, 0)
 
 
+def parse_semver(version: Any) -> Optional[Tuple[int, int, int]]:
+    if not isinstance(version, str):
+        return None
+    m = _RE_SEMVER.match(version.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def is_newer_version(latest: str, current: str) -> bool:
+    v_latest = parse_semver(latest)
+    v_current = parse_semver(current)
+    if v_latest is None or v_current is None:
+        return False
+    return v_latest > v_current
+
+
+def _is_trusted_executable(path: str, require_root_owner: bool) -> bool:
+    """Verify binary exists, is a regular executable file, and is not world-writable."""
+    try:
+        resolved = os.path.realpath(path)
+        st = os.stat(resolved)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if not os.access(resolved, os.X_OK):
+            return False
+        if st.st_mode & stat.S_IWOTH:
+            return False
+        if require_root_owner and st.st_uid != 0:
+            return False
+        return True
+    except OSError:
+        return False
+
+
 def _clean_field(text: str) -> str:
-    cleaned = text.strip()
+    cleaned = sanitize_text(text, max_len=128)
     if cleaned.lower() in ("", "unspecified", "none", "null", "0", "00000000", "unknown"):
         return ""
     return cleaned
@@ -156,7 +259,7 @@ def _clean_field(text: str) -> str:
 def _format_connector_name(drm_connector: str) -> str:
     if not drm_connector:
         return ""
-    return re.sub(r"^card\d+-", "", drm_connector.strip())
+    return re.sub(r"^card\d+-", "", sanitize_text(drm_connector, 64))
 
 
 def _is_internal_connector(drm_connector: str) -> bool:
@@ -175,7 +278,7 @@ def _build_display_entry(
     mfg = _clean_field(manufacturer)
     mdl = _clean_field(model)
     ser = _clean_field(serial)
-    connector = drm_connector.strip()
+    connector = sanitize_text(drm_connector, 64)
     short_conn = _format_connector_name(connector)
 
     if mdl and mfg and not mdl.upper().startswith(mfg.upper()):
@@ -232,9 +335,7 @@ def parse_edid(data: bytes) -> Optional[Dict[str, str]]:
     c1 = ((mfg_raw >> 10) & 0x1F) + 64
     c2 = ((mfg_raw >> 5) & 0x1F) + 64
     c3 = (mfg_raw & 0x1F) + 64
-    manufacturer = "".join(
-        chr(c) for c in (c1, c2, c3) if 65 <= c <= 90
-    )
+    manufacturer = "".join(chr(c) for c in (c1, c2, c3) if 65 <= c <= 90)
 
     model = ""
     serial = ""
@@ -300,19 +401,17 @@ def parse_ddc_vcp_reply(
     length = reply[1] & 0x7F
     if length < 8 or len(reply) < length + 3:
         return None
-    if reply[2] != 0x02:  # VCP Feature Reply opcode
+    if reply[2] != 0x02:
         return None
-    if reply[3] != 0x00:  # 0x00 = No Error; 0x01 = Unsupported VCP code
+    if reply[3] != 0x00:
         return None
     if reply[4] != (expected_vcp & 0xFF):
         return None
 
-    # Validate XOR checksum per VESA DDC/CI (host destination addr 0x50 ^ bytes[0..length+1])
     chk_idx = length + 2
     calc_50 = 0x50
     for b in reply[:chk_idx]:
         calc_50 ^= b
-    # Some non-compliant monitors compute checksum seeded with 0x6F (read addr)
     calc_6f = 0x6F
     for b in reply[:chk_idx]:
         calc_6f ^= b
@@ -324,6 +423,24 @@ def parse_ddc_vcp_reply(
     if max_val <= 0:
         return None
     return (max(0, min(max_val, cur_val)), max_val)
+
+
+def _open_i2c_device(bus: int) -> int:
+    """Safely open /dev/i2c-<bus>, rejecting symlinks and non-character devices."""
+    bus_id = parse_bus_id(bus)
+    if bus_id is None:
+        raise ValueError(f"Invalid I2C bus ID: {bus!r}")
+    dev_path = f"/dev/i2c-{bus_id}"
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(dev_path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISCHR(st.st_mode):
+            raise OSError(f"{dev_path} is not a character device")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def _i2c_set_slave(fd: int, addr: int) -> None:
@@ -357,17 +474,16 @@ def _map_drm_connectors_by_bus() -> Dict[int, str]:
 
 
 def _native_i2c_read_edid_sync(bus: int) -> Optional[bytes]:
-    dev_path = f"/dev/i2c-{bus}"
     fd = -1
     try:
-        fd = os.open(dev_path, os.O_RDWR)
+        fd = _open_i2c_device(bus)
         _i2c_set_slave(fd, DDC_EDID_ADDR)
         os.write(fd, b"\x00")
         data = os.read(fd, 128)
         if len(data) >= 128 and data[:8] == EDID_MAGIC:
             return data[:128]
         return None
-    except OSError:
+    except (OSError, ValueError):
         return None
     finally:
         if fd >= 0:
@@ -380,14 +496,13 @@ def _native_i2c_read_edid_sync(bus: int) -> Optional[bytes]:
 def _native_i2c_get_vcp_sync(
     bus: int, sleep_multiplier: float = 0.5
 ) -> Optional[Tuple[int, int]]:
-    dev_path = f"/dev/i2c-{bus}"
     packet = build_ddc_get_vcp_packet(DDC_VCP_BRIGHTNESS)
     wait_s = max(0.04, 0.06 * sleep_multiplier)
 
     for attempt in range(2):
         fd = -1
         try:
-            fd = os.open(dev_path, os.O_RDWR)
+            fd = _open_i2c_device(bus)
             _i2c_set_slave(fd, DDC_CI_ADDR)
             os.write(fd, packet)
             time.sleep(wait_s * (1.0 if attempt == 0 else 1.8))
@@ -395,7 +510,7 @@ def _native_i2c_get_vcp_sync(
             parsed = parse_ddc_vcp_reply(reply, DDC_VCP_BRIGHTNESS)
             if parsed is not None:
                 return parsed
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             if fd >= 0:
@@ -411,7 +526,6 @@ def _native_i2c_get_vcp_sync(
 def _native_i2c_set_vcp_sync(
     bus: int, raw_value: int, sleep_multiplier: float = 0.5
 ) -> Tuple[bool, str]:
-    dev_path = f"/dev/i2c-{bus}"
     packet = build_ddc_set_vcp_packet(DDC_VCP_BRIGHTNESS, raw_value)
     wait_s = max(0.04, 0.05 * sleep_multiplier)
     last_err = ""
@@ -419,12 +533,12 @@ def _native_i2c_set_vcp_sync(
     for attempt in range(2):
         fd = -1
         try:
-            fd = os.open(dev_path, os.O_RDWR)
+            fd = _open_i2c_device(bus)
             _i2c_set_slave(fd, DDC_CI_ADDR)
             os.write(fd, packet)
             time.sleep(wait_s)
             return (True, "")
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             last_err = str(exc)
         finally:
             if fd >= 0:
@@ -434,7 +548,232 @@ def _native_i2c_set_vcp_sync(
                     pass
         if attempt == 0:
             time.sleep(0.1)
-    return (False, last_err or f"I2C write failed on {dev_path}")
+    return (False, last_err or f"I2C write failed on bus {bus}")
+
+
+# ------------------------------------------------------------------
+# Hardened GitHub Releases self-updater helpers
+# ------------------------------------------------------------------
+
+
+def validate_https_url(url: str, allowed_hosts: Iterable[str]) -> str:
+    """Enforce HTTPS, strict hostname allowlist, and no userinfo/control chars."""
+    if not isinstance(url, str) or not url or _RE_CONTROL_CHARS.search(url):
+        raise ValueError("Invalid URL")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https":
+        raise ValueError(f"Blocked non-HTTPS URL scheme: {parsed.scheme!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("Blocked URL containing credentials")
+    host = (parsed.hostname or "").lower()
+    allowed_set = {h.lower() for h in allowed_hosts}
+    if host not in allowed_set:
+        raise ValueError(f"Blocked untrusted host: {host!r}")
+    return url
+
+
+class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allowed_hosts: Iterable[str]) -> None:
+        super().__init__()
+        self._allowed_hosts = frozenset(h.lower() for h in allowed_hosts)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        validate_https_url(resolved, self._allowed_hosts)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def https_get_bytes(
+    url: str,
+    allowed_hosts: Iterable[str],
+    max_bytes: int,
+    timeout: float = 20.0,
+    accept: str = "application/octet-stream",
+) -> bytes:
+    """Download bytes over verified TLS with strict host allowlisting on redirects and size caps."""
+    validate_https_url(url, allowed_hosts)
+    ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        _AllowlistedRedirectHandler(allowed_hosts),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": accept,
+            "User-Agent": f"Decky-Brightness-Control/{PLUGIN_VERSION}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        method="GET",
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        validate_https_url(final_url, allowed_hosts)
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Download exceeded safety limit ({max_bytes} bytes)")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def validate_and_extract_update_zip(zip_bytes: bytes, staging_dir: Path) -> Tuple[Path, str]:
+    """
+    Strictly validate an update ZIP archive (Zip-Slip, symlink, zip-bomb, manifest,
+    and Python AST checks) and extract it cleanly into `staging_dir`.
+    Returns (extracted_plugin_root, new_version).
+    """
+    if len(zip_bytes) > MAX_UPDATE_ZIP_BYTES:
+        raise ValueError("Update archive exceeds maximum allowed size")
+
+    staging_root = staging_dir.resolve()
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise ValueError(f"Corrupted ZIP archive entry: {bad}")
+
+        infos = zf.infolist()
+        if not infos or len(infos) > MAX_UPDATE_ZIP_ENTRIES:
+            raise ValueError("Update archive contains invalid number of entries")
+
+        top_dirs: set[str] = set()
+        total_uncompressed = 0
+
+        for info in infos:
+            name = info.filename
+            if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+                raise ValueError(f"Unsafe ZIP entry path: {name!r}")
+
+            # Reject symlinks, FIFOs, and special device files stored in Unix mode bits
+            unix_mode = (info.external_attr >> 16) & 0xFFFF
+            if unix_mode != 0:
+                if stat.S_ISLNK(unix_mode) or stat.S_ISCHR(unix_mode) or stat.S_ISBLK(unix_mode) or stat.S_ISFIFO(unix_mode):
+                    raise ValueError(f"Unsafe special/symlink entry in ZIP: {name!r}")
+
+            parts = Path(name).parts
+            if not parts or any(p in ("", ".", "..") or ":" in p for p in parts):
+                raise ValueError(f"Path traversal detected in ZIP entry: {name!r}")
+
+            top_dirs.add(parts[0])
+            if len(top_dirs) > 1:
+                raise ValueError("Update ZIP must contain a single top-level plugin folder")
+
+            total_uncompressed += max(0, info.file_size)
+            if total_uncompressed > MAX_UPDATE_UNCOMPRESSED_BYTES:
+                raise ValueError("Uncompressed update archive exceeds safety limit")
+
+        top_folder = next(iter(top_dirs))
+
+        for info in infos:
+            rel_path = Path(info.filename)
+            dest = (staging_root / rel_path).resolve()
+            if staging_root not in dest.parents and dest != staging_root:
+                raise ValueError(f"ZIP entry escapes staging directory: {info.filename!r}")
+
+            if info.is_dir():
+                dest.mkdir(parents=True, exist_ok=True)
+                continue
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, dest.open("wb") as dst:
+                remaining = MAX_UPDATE_UNCOMPRESSED_BYTES
+                while True:
+                    buf = src.read(65536)
+                    if not buf:
+                        break
+                    remaining -= len(buf)
+                    if remaining < 0:
+                        raise ValueError("ZIP entry expanded beyond allowed size limit")
+                    dst.write(buf)
+            os.chmod(dest, 0o644)
+
+    plugin_root = (staging_root / top_folder).resolve()
+    required_files = ("plugin.json", "package.json", "main.py", "dist/index.js")
+    for rel in required_files:
+        fpath = plugin_root / rel
+        if not fpath.is_file() or fpath.is_symlink():
+            raise ValueError(f"Update package missing required file: {rel}")
+
+    plugin_meta = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))
+    if plugin_meta.get("name") != PLUGIN_NAME:
+        raise ValueError(f"Unexpected plugin name in update: {plugin_meta.get('name')!r}")
+    if plugin_meta.get("api_version") != 1:
+        raise ValueError(f"Unsupported api_version in update: {plugin_meta.get('api_version')!r}")
+
+    pkg_meta = json.loads((plugin_root / "package.json").read_text(encoding="utf-8"))
+    new_version = str(pkg_meta.get("version", "")).strip()
+    if parse_semver(new_version) is None:
+        raise ValueError(f"Invalid package.json version in update: {new_version!r}")
+
+    # Validate main.py syntax before touching installed files
+    main_src = (plugin_root / "main.py").read_text(encoding="utf-8")
+    ast.parse(main_src, filename="main.py")
+
+    dist_js = (plugin_root / "dist/index.js").read_text(encoding="utf-8")
+    if len(dist_js) < 100 or PLUGIN_NAME not in dist_js:
+        raise ValueError("Invalid dist/index.js bundle in update")
+
+    return (plugin_root, new_version)
+
+
+def install_staged_update(staged_plugin_dir: Path, target_plugin_dir: Path) -> List[str]:
+    """
+    Atomically install validated files from `staged_plugin_dir` into `target_plugin_dir`.
+    Never touches DECKY_PLUGIN_SETTINGS_DIR or follows symlinks inside target.
+    """
+    if not target_plugin_dir.exists() or target_plugin_dir.is_symlink() or not target_plugin_dir.is_dir():
+        raise ValueError("Target plugin directory is invalid")
+
+    existing_manifest = target_plugin_dir / "plugin.json"
+    if not existing_manifest.is_file() or existing_manifest.is_symlink():
+        raise ValueError("Target directory does not contain a valid plugin.json")
+    existing_meta = json.loads(existing_manifest.read_text(encoding="utf-8"))
+    if existing_meta.get("name") != PLUGIN_NAME:
+        raise ValueError("Refusing to overwrite unrelated plugin directory")
+
+    target_root = target_plugin_dir.resolve()
+    installed_files: List[str] = []
+
+    for src_path in sorted(staged_plugin_dir.rglob("*")):
+        rel = src_path.relative_to(staged_plugin_dir)
+        dest_path = (target_root / rel).resolve()
+        if target_root not in dest_path.parents:
+            raise ValueError(f"Refusing to write outside plugin directory: {rel}")
+
+        if src_path.is_dir():
+            if dest_path.is_symlink():
+                raise ValueError(f"Refusing to follow symlink directory: {dest_path}")
+            dest_path.mkdir(parents=True, exist_ok=True)
+            os.chmod(dest_path, 0o755)
+            continue
+
+        if dest_path.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink file: {dest_path}")
+
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        data = src_path.read_bytes()
+        fd, tmp_name = tempfile.mkstemp(dir=str(dest_path.parent), prefix=".update.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as fp:
+                fp.write(data)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, dest_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        installed_files.append(str(rel))
+
+    return installed_files
 
 
 # ------------------------------------------------------------------
@@ -456,8 +795,8 @@ def parse_detect_output(stdout: str) -> List[Dict[str, Any]]:
         nonlocal current
         if current is None:
             return
-        bus = current.get("bus")
-        if isinstance(bus, int) and bus >= 0 and bus not in seen_buses:
+        bus = parse_bus_id(current.get("bus"))
+        if bus is not None and bus not in seen_buses:
             seen_buses.add(bus)
             displays.append(
                 _build_display_entry(
@@ -615,8 +954,12 @@ def sanitize_settings(raw: Any) -> Dict[str, Any]:
     if isinstance(enabled_raw, dict):
         cleaned_enabled: Dict[str, bool] = {}
         for k, v in enabled_raw.items():
-            if isinstance(k, str) and len(k) <= 256 and isinstance(v, bool):
-                cleaned_enabled[k] = v
+            if len(cleaned_enabled) >= MAX_ENABLED_DISPLAYS:
+                break
+            if isinstance(k, str) and isinstance(v, bool):
+                clean_key = sanitize_text(k, max_len=256)
+                if clean_key:
+                    cleaned_enabled[clean_key] = v
         result["enabled_displays"] = cleaned_enabled
 
     return result
@@ -625,8 +968,13 @@ def sanitize_settings(raw: Any) -> Dict[str, Any]:
 class Plugin:
     """Decky Loader backend for Decky Brightness Control."""
 
-    def __init__(self, settings_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        settings_dir: Optional[Path] = None,
+        plugin_dir: Optional[Path] = None,
+    ) -> None:
         self._settings_dir: Path = settings_dir or SETTINGS_DIR
+        self._plugin_dir: Path = plugin_dir or PLUGIN_DIR
         self._settings_file: Path = self._settings_dir / "settings.json"
         self._settings: Dict[str, Any] = dict(DEFAULT_SETTINGS)
         self._settings["enabled_displays"] = {}
@@ -639,8 +987,10 @@ class Plugin:
         self._display_order: List[int] = []
         self._last_detect_ts: float = 0.0
         self._last_error: Optional[str] = None
+        self._latest_release_cache: Optional[Dict[str, Any]] = None
 
         self._detect_lock: Optional[asyncio.Lock] = None
+        self._update_lock: Optional[asyncio.Lock] = None
         self._bus_locks: Dict[int, asyncio.Lock] = {}
         self._pending_targets: Dict[int, int] = {}
         self._bus_events: Dict[int, asyncio.Event] = {}
@@ -652,6 +1002,11 @@ class Plugin:
             self._detect_lock = asyncio.Lock()
         return self._detect_lock
 
+    def _get_update_lock(self) -> asyncio.Lock:
+        if self._update_lock is None:
+            self._update_lock = asyncio.Lock()
+        return self._update_lock
+
     def _get_bus_lock(self, bus: int) -> asyncio.Lock:
         lock = self._bus_locks.get(bus)
         if lock is None:
@@ -659,26 +1014,30 @@ class Plugin:
             self._bus_locks[bus] = lock
         return lock
 
+    def _is_root(self) -> bool:
+        return hasattr(os, "geteuid") and os.geteuid() == 0
+
     def _find_ddcutil(self) -> Optional[str]:
-        if self._ddcutil_path and os.path.isfile(self._ddcutil_path):
+        require_root = self._is_root()
+        if self._ddcutil_path and _is_trusted_executable(self._ddcutil_path, require_root):
             return self._ddcutil_path
-        found = shutil.which("ddcutil")
-        if found:
-            self._ddcutil_path = found
-            return found
+        # Trusted absolute system paths FIRST to prevent PATH hijacking when running as root
         for candidate in DDCUTIL_SEARCH_PATHS:
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                self._ddcutil_path = candidate
-                return candidate
+            if _is_trusted_executable(candidate, require_root):
+                self._ddcutil_path = os.path.realpath(candidate)
+                return self._ddcutil_path
+        if not require_root:
+            found = shutil.which("ddcutil")
+            if found and _is_trusted_executable(found, False):
+                self._ddcutil_path = os.path.realpath(found)
+                return self._ddcutil_path
         return None
 
     def _find_modprobe(self) -> Optional[str]:
-        found = shutil.which("modprobe")
-        if found:
-            return found
+        require_root = self._is_root()
         for candidate in MODPROBE_SEARCH_PATHS:
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
+            if _is_trusted_executable(candidate, require_root):
+                return os.path.realpath(candidate)
         return None
 
     def _list_i2c_buses(self) -> List[int]:
@@ -687,7 +1046,9 @@ class Plugin:
             for dev in glob.glob("/dev/i2c-*"):
                 m = re.search(r"/dev/i2c-(\d+)$", dev)
                 if m:
-                    buses.append(int(m.group(1)))
+                    bus_id = parse_bus_id(int(m.group(1)))
+                    if bus_id is not None:
+                        buses.append(bus_id)
         except OSError:
             pass
         return sorted(set(buses))
@@ -701,9 +1062,6 @@ class Plugin:
         if self._count_i2c_devices() > 0:
             return "native_i2c"
         return "none"
-
-    def _is_root(self) -> bool:
-        return hasattr(os, "geteuid") and os.geteuid() == 0
 
     async def _run_command(
         self, args: List[str], timeout: float = 8.0
@@ -731,7 +1089,7 @@ class Plugin:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except Exception:
                     pass
-            return (-124, "", f"Command timed out after {timeout}s: {' '.join(args)}")
+            return (-124, "", f"Command timed out after {timeout}s")
         except FileNotFoundError as exc:
             return (-127, "", str(exc))
         except asyncio.CancelledError:
@@ -757,7 +1115,7 @@ class Plugin:
         LOGGER.info("No /dev/i2c-* devices found; attempting `modprobe i2c-dev`")
         rc, _, stderr = await self._run_command([modprobe, "i2c-dev"], timeout=5.0)
         if rc != 0:
-            LOGGER.warning("modprobe i2c-dev failed (rc=%s): %s", rc, stderr.strip())
+            LOGGER.warning("modprobe i2c-dev failed (rc=%s): %s", rc, sanitize_text(stderr))
 
     async def _detect_ddcutil_version(self) -> Optional[str]:
         if self._ddcutil_version:
@@ -772,12 +1130,21 @@ class Plugin:
                 self._ddcutil_version = m.group(1)
             else:
                 first_line = stdout.strip().splitlines()[0] if stdout.strip() else "unknown"
-                self._ddcutil_version = first_line[:64]
+                self._ddcutil_version = sanitize_text(first_line, 64)
         return self._ddcutil_version
 
     def _load_settings(self) -> None:
         try:
+            if self._settings_dir.is_symlink() or self._settings_file.is_symlink():
+                LOGGER.warning("Refusing to load settings from symlink path")
+                self._settings = sanitize_settings({})
+                return
             if self._settings_file.is_file():
+                st = self._settings_file.stat()
+                if st.st_size > MAX_SETTINGS_FILE_BYTES:
+                    LOGGER.warning("Settings file exceeds size cap; using defaults")
+                    self._settings = sanitize_settings({})
+                    return
                 with self._settings_file.open("r", encoding="utf-8") as fp:
                     data = json.load(fp)
                 self._settings = sanitize_settings(data)
@@ -788,16 +1155,29 @@ class Plugin:
             self._settings = sanitize_settings({})
 
     def _save_settings(self) -> None:
+        tmp_name: Optional[str] = None
         try:
+            if self._settings_dir.is_symlink() or self._settings_file.is_symlink():
+                LOGGER.error("Refusing to save settings to symlink path")
+                return
             self._settings_dir.mkdir(parents=True, exist_ok=True)
-            tmp_path = self._settings_file.with_suffix(".json.tmp")
-            with tmp_path.open("w", encoding="utf-8") as fp:
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(self._settings_dir), prefix=".settings.", suffix=".tmp"
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
                 json.dump(self._settings, fp, indent=2, sort_keys=True)
                 fp.flush()
                 os.fsync(fp.fileno())
-            os.replace(tmp_path, self._settings_file)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, self._settings_file)
+            tmp_name = None
         except Exception as exc:
             LOGGER.error("Failed to save settings: %s", exc)
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
     def _serialize_displays(self) -> List[Dict[str, Any]]:
         enabled_map = self._settings.get("enabled_displays", {})
@@ -913,7 +1293,7 @@ class Plugin:
                 "getvcp 10 failed on bus %s (rc=%s): %s",
                 bus,
                 rc,
-                (stderr or stdout).strip()[:200],
+                sanitize_text(stderr or stdout),
             )
             return None
 
@@ -939,9 +1319,10 @@ class Plugin:
                 disp["error"] = None
                 self._last_error = None
                 return True
-            disp["error"] = err_msg[:200]
-            self._last_error = f"Bus {bus}: {err_msg[:200]}"
-            LOGGER.warning("native I2C setvcp 10 %s failed on bus %s: %s", raw_val, bus, err_msg)
+            clean_err = sanitize_text(err_msg)
+            disp["error"] = clean_err
+            self._last_error = f"Bus {bus}: {clean_err}"
+            LOGGER.warning("native I2C setvcp 10 %s failed on bus %s: %s", raw_val, bus, clean_err)
             return False
 
         async with lock:
@@ -992,7 +1373,7 @@ class Plugin:
                 self._last_error = None
                 return True
 
-            err_msg = (stderr or stdout or f"ddcutil exited with code {rc}").strip()[:200]
+            err_msg = sanitize_text(stderr or stdout or f"ddcutil exited with code {rc}")
             disp["error"] = err_msg
             self._last_error = f"Bus {bus}: {err_msg}"
             LOGGER.warning("setvcp 10 %s failed on bus %s: %s", raw_val, bus, err_msg)
@@ -1015,7 +1396,7 @@ class Plugin:
         except asyncio.CancelledError:
             return
 
-    def _enqueue_bus_brightness(self, bus: int, percent: int) -> bool:
+    def _enqueue_bus_brightness(self, bus: int, percent: Any) -> bool:
         if self._unloading or bus not in self._displays:
             return False
         disp = self._displays[bus]
@@ -1024,7 +1405,7 @@ class Plugin:
 
         min_b = int(self._settings.get("min_brightness", 0))
         max_b = int(self._settings.get("max_brightness", 100))
-        clamped = clamp_int(percent, min_b, max_b, 50)
+        clamped = clamp_int(percent, min_b, max_b, disp.get("brightness", 50))
 
         disp["brightness"] = clamped
         disp["raw_value"] = percent_to_raw(clamped, int(disp.get("max_value", 100) or 100))
@@ -1076,7 +1457,6 @@ class Plugin:
                     )
                     return await self.get_status()
 
-                # Pure-Python native I2C DDC/CI fallback (works on stock SteamOS!)
                 discovered = await self._native_i2c_detect_displays()
                 new_displays: Dict[int, Dict[str, Any]] = {}
                 new_order: List[int] = []
@@ -1111,9 +1491,9 @@ class Plugin:
                 rc, stdout, stderr = await self._run_command(cmd, timeout=15.0)
 
             if rc != 0 and not stdout.strip():
-                self._last_error = (
-                    stderr.strip() or f"ddcutil detect failed with exit code {rc}"
-                )[:240]
+                self._last_error = sanitize_text(
+                    stderr or f"ddcutil detect failed with exit code {rc}", 240
+                )
                 LOGGER.warning("ddcutil detect error: %s", self._last_error)
                 return await self.get_status()
 
@@ -1180,9 +1560,8 @@ class Plugin:
 
     async def get_brightness(self, bus: int) -> Dict[str, Any]:
         """Read current brightness for a specific I2C bus."""
-        try:
-            bus_int = int(bus)
-        except (TypeError, ValueError):
+        bus_int = parse_bus_id(bus)
+        if bus_int is None:
             return {"ok": False, "error": "Invalid I2C bus"}
 
         disp = self._displays.get(bus_int)
@@ -1204,9 +1583,8 @@ class Plugin:
 
     async def set_brightness(self, bus: int, brightness: int) -> Dict[str, Any]:
         """Queue a coalesced brightness update for a single display."""
-        try:
-            bus_int = int(bus)
-        except (TypeError, ValueError):
+        bus_int = parse_bus_id(bus)
+        if bus_int is None:
             return {"ok": False, "error": "Invalid I2C bus"}
 
         if bus_int not in self._displays:
@@ -1258,6 +1636,166 @@ class Plugin:
         self._settings = sanitize_settings(merged)
         self._save_settings()
         return {"ok": True, "settings": dict(self._settings)}
+
+    # ------------------------------------------------------------------
+    # Hardened GitHub Releases self-updater RPC methods
+    # ------------------------------------------------------------------
+
+    def _fetch_latest_release_sync(self) -> Dict[str, Any]:
+        raw_bytes = https_get_bytes(
+            GITHUB_LATEST_RELEASE_URL,
+            allowed_hosts=ALLOWED_API_HOSTS,
+            max_bytes=MAX_API_RESPONSE_BYTES,
+            timeout=15.0,
+            accept="application/vnd.github+json",
+        )
+        data = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Unexpected GitHub release response")
+        if data.get("draft") or data.get("prerelease"):
+            raise ValueError("Latest release is not a stable release")
+
+        tag = sanitize_text(str(data.get("tag_name", "")), 64)
+        parsed_ver = parse_semver(tag)
+        if parsed_ver is None:
+            raise ValueError(f"Unparseable release tag: {tag!r}")
+
+        normalized_ver = f"{parsed_ver[0]}.{parsed_ver[1]}.{parsed_ver[2]}"
+        assets = data.get("assets") or []
+        download_url = ""
+        asset_name = ""
+        asset_size = 0
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name", ""))
+            url = str(asset.get("browser_download_url", ""))
+            if name.lower().endswith(".zip") and url.startswith(GITHUB_DOWNLOAD_PREFIX):
+                validate_https_url(url, ALLOWED_DOWNLOAD_HOSTS)
+                download_url = url
+                asset_name = sanitize_text(name, 128)
+                asset_size = int(asset.get("size") or 0)
+                break
+
+        if not download_url:
+            raise ValueError("No valid ZIP asset found on latest GitHub release")
+
+        return {
+            "ok": True,
+            "current_version": PLUGIN_VERSION,
+            "latest_version": normalized_ver,
+            "tag_name": tag,
+            "release_name": sanitize_text(str(data.get("name") or tag), 128),
+            "release_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/{tag}",
+            "download_url": download_url,
+            "asset_name": asset_name,
+            "asset_size": asset_size,
+            "update_available": is_newer_version(normalized_ver, PLUGIN_VERSION),
+            "error": None,
+        }
+
+    async def check_for_updates(self) -> Dict[str, Any]:
+        """Query GitHub Releases API to check whether a newer stable version exists."""
+        try:
+            info = await asyncio.to_thread(self._fetch_latest_release_sync)
+            self._latest_release_cache = info
+            return dict(info)
+        except urllib.error.HTTPError as exc:
+            err = f"GitHub API HTTP {exc.code}"
+        except urllib.error.URLError as exc:
+            err = f"Network error: {sanitize_text(str(exc.reason), 120)}"
+        except Exception as exc:
+            err = sanitize_text(str(exc), 160)
+        LOGGER.warning("Update check failed: %s", err)
+        return {
+            "ok": False,
+            "current_version": PLUGIN_VERSION,
+            "latest_version": None,
+            "tag_name": None,
+            "release_name": None,
+            "release_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases",
+            "download_url": None,
+            "asset_name": None,
+            "asset_size": 0,
+            "update_available": False,
+            "error": err,
+        }
+
+    def _download_and_install_sync(self, download_url: str, expected_version: str) -> Dict[str, Any]:
+        if not download_url.startswith(GITHUB_DOWNLOAD_PREFIX):
+            raise ValueError("Download URL does not match official repository releases")
+        validate_https_url(download_url, ALLOWED_DOWNLOAD_HOSTS)
+
+        zip_bytes = https_get_bytes(
+            download_url,
+            allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
+            max_bytes=MAX_UPDATE_ZIP_BYTES,
+            timeout=30.0,
+            accept="application/octet-stream",
+        )
+
+        staging_base = Path(tempfile.mkdtemp(prefix="dbc-update-"))
+        try:
+            os.chmod(staging_base, 0o700)
+            staged_root, archive_version = validate_and_extract_update_zip(zip_bytes, staging_base)
+            if parse_semver(archive_version) != parse_semver(expected_version):
+                raise ValueError(
+                    f"Archive version ({archive_version}) does not match release ({expected_version})"
+                )
+            installed_files = install_staged_update(staged_root, self._plugin_dir)
+            return {
+                "ok": True,
+                "installed_version": archive_version,
+                "files_updated": len(installed_files),
+                "reload_required": True,
+                "error": None,
+            }
+        finally:
+            shutil.rmtree(staging_base, ignore_errors=True)
+
+    async def install_latest_update(self) -> Dict[str, Any]:
+        """Download, verify, and atomically install the latest GitHub release."""
+        async with self._get_update_lock():
+            info = await self.check_for_updates()
+            if not info.get("ok"):
+                return {
+                    "ok": False,
+                    "installed_version": None,
+                    "files_updated": 0,
+                    "reload_required": False,
+                    "error": info.get("error") or "Update check failed",
+                }
+            if not info.get("update_available"):
+                return {
+                    "ok": True,
+                    "installed_version": PLUGIN_VERSION,
+                    "files_updated": 0,
+                    "reload_required": False,
+                    "already_up_to_date": True,
+                    "error": None,
+                }
+            download_url = str(info.get("download_url") or "")
+            expected_version = str(info.get("latest_version") or "")
+            try:
+                result = await asyncio.to_thread(
+                    self._download_and_install_sync, download_url, expected_version
+                )
+                LOGGER.info(
+                    "Installed Decky Brightness Control v%s (%d files updated)",
+                    result["installed_version"],
+                    result["files_updated"],
+                )
+                return result
+            except Exception as exc:
+                err = sanitize_text(str(exc), 200)
+                LOGGER.error("Self-update failed: %s", err)
+                return {
+                    "ok": False,
+                    "installed_version": None,
+                    "files_updated": 0,
+                    "reload_required": False,
+                    "error": err,
+                }
 
     # ------------------------------------------------------------------
     # Decky Loader lifecycle hooks
