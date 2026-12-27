@@ -24,6 +24,8 @@ from main import (  # noqa: E402
     build_clean_env,
     build_ddc_get_vcp_packet,
     build_ddc_set_vcp_packet,
+    build_verified_ssl_context,
+    find_ca_bundle,
     install_staged_update,
     is_newer_version,
     parse_bus_id,
@@ -204,6 +206,14 @@ Display 2
         self.assertIsNone(parse_bus_id("8;rm -rf /"))
         self.assertEqual(parse_bus_id(8), 8)
         self.assertEqual(parse_bus_id("8"), 8)
+
+        # SSL context must always enforce strict verification + TLSv1.2+
+        ctx = build_verified_ssl_context()
+        self.assertTrue(ctx.check_hostname)
+        self.assertEqual(ctx.verify_mode, main.ssl.CERT_REQUIRED)
+        ca = find_ca_bundle()
+        if ca is not None:
+            self.assertTrue(os.path.isfile(ca))
 
         # Semver checks
         self.assertEqual(parse_semver("v1.2.0"), (1, 2, 0))
@@ -471,7 +481,7 @@ class TestPluginAsyncBehavior(unittest.IsolatedAsyncioTestCase):
             if not real_plugin._find_ddcutil():
                 self.skipTest("ddcutil not installed on host")
             status_ddc = await real_plugin.refresh_displays()
-            self.assertEqual(status_ddc["plugin_version"], "1.2.0")
+            self.assertEqual(status_ddc["plugin_version"], "1.2.1")
             self.assertEqual(status_ddc["backend_mode"], "ddcutil")
 
             native_plugin = Plugin(settings_dir=self.settings_dir, plugin_dir=self.plugin_dir)

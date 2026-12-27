@@ -51,7 +51,17 @@ except ImportError:
     PLUGIN_DIR = Path(os.environ.get("DECKY_PLUGIN_DIR", str(Path(__file__).resolve().parent)))
 
 PLUGIN_NAME = "Decky Brightness Control"
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
+
+CA_BUNDLE_CANDIDATES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/certs/ca-bundle.crt",
+    "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cert.pem",
+)
 
 # GitHub Releases self-updater security constants (strictly hardcoded)
 GITHUB_OWNER = "Cyangata"
@@ -583,6 +593,57 @@ class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
+def find_ca_bundle() -> Optional[str]:
+    """
+    Locate a valid PEM CA certificate bundle across Linux distros (Bazzite/Fedora,
+    SteamOS/Arch, Debian/Ubuntu, openSUSE). Necessary because Decky Loader's
+    PyInstaller-frozen OpenSSL often points to a non-existent build-host CA path.
+    """
+    candidates: List[str] = []
+    env_ca = os.environ.get("SSL_CERT_FILE", "").strip()
+    if env_ca:
+        candidates.append(env_ca)
+    candidates.extend(CA_BUNDLE_CANDIDATES)
+    try:
+        import certifi  # type: ignore
+
+        c_path = certifi.where()
+        if isinstance(c_path, str) and c_path:
+            candidates.append(c_path)
+    except Exception:
+        pass
+
+    seen: set[str] = set()
+    for path in candidates:
+        try:
+            real = os.path.realpath(path)
+            if real in seen or not os.path.isfile(real):
+                continue
+            seen.add(real)
+            st = os.stat(real)
+            # Must be a non-empty real CA bundle (> 2 KB) containing PEM certs
+            if st.st_size < 2048:
+                continue
+            with open(real, "rb") as fp:
+                head = fp.read(4096)
+            if b"BEGIN CERTIFICATE" in head:
+                return real
+        except OSError:
+            continue
+    return None
+
+
+def build_verified_ssl_context() -> ssl.SSLContext:
+    """Create a strictly verified TLS 1.2+ SSLContext using the discovered CA bundle."""
+    cafile = find_ca_bundle()
+    ctx = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    if hasattr(ssl, "TLSVersion"):
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
 def https_get_bytes(
     url: str,
     allowed_hosts: Iterable[str],
@@ -592,7 +653,7 @@ def https_get_bytes(
 ) -> bytes:
     """Download bytes over verified TLS with strict host allowlisting on redirects and size caps."""
     validate_https_url(url, allowed_hosts)
-    ctx = ssl.create_default_context()
+    ctx = build_verified_ssl_context()
     opener = urllib.request.build_opener(
         _AllowlistedRedirectHandler(allowed_hosts),
         urllib.request.HTTPSHandler(context=ctx),

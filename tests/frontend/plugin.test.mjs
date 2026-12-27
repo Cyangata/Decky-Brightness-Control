@@ -184,7 +184,7 @@ function createMockSteamEnvironment({ backendCalls = [], initialDisplays = null,
           backendCalls.push({ method: methodName, args });
           if (methodName === "get_status" || methodName === "refresh_displays") {
             return {
-              plugin_version: "1.2.0",
+              plugin_version: "1.2.1",
               backend_mode: "ddcutil",
               ddcutil_available: true,
               ddcutil_path: "/usr/bin/ddcutil",

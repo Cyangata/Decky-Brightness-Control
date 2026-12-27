@@ -1,6 +1,6 @@
 {
   "name": "decky-brightness-control",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "DDC/CI external display brightness control integrated directly into the Steam Quick Access Menu above Volume and Microphone sliders.",
   "packageManager": "pnpm@9.15.4",
   "type": "module",

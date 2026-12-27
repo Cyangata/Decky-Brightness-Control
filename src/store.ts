@@ -288,7 +288,7 @@ export class BrightnessStore {
       if (this.unmounted) return;
       this.updateInfo = {
         ok: false,
-        current_version: this.status?.plugin_version ?? "1.2.0",
+        current_version: this.status?.plugin_version ?? "1.2.1",
         latest_version: null,
         tag_name: null,
         release_name: null,

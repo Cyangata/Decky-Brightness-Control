@@ -354,7 +354,7 @@ export const PluginPanel: React.FC = () => {
         </PanelSectionRow>
         <PanelSectionRow>
           <Field label={strings.versionLabel} bottomSeparator="none">
-            {status?.plugin_version ?? "1.2.0"}
+            {status?.plugin_version ?? "1.2.1"}
           </Field>
         </PanelSectionRow>
         {(status?.last_error || lastClientError) && (

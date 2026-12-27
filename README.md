@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.2.0-F5A623" />
+  <img alt="Version" src="https://img.shields.io/badge/version-1.2.1-F5A623" />
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green" />
   <img alt="Platforms" src="https://img.shields.io/badge/OS-SteamOS%20%7C%20Bazzite%20%7C%20Linux-blue" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-Python%20stdlib-yellow" />
@@ -61,7 +61,7 @@ flowchart LR
 
 ---
 
-## Features (v1.2.0)
+## Features (v1.2.1)
 
 ### 1. Native Quick Settings (QAM) Injection
 - Places the **Brightness** slider directly above the **Volume** and **Microphone** sliders inside Steam's Quick Settings tab.
